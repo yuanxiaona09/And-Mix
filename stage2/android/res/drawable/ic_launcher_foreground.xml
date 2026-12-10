@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Outgoing track curve fading down-right -->
+    <path
+        android:pathData="M26,40 C40,40 46,68 62,68 L82,68"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="6.5"
+        android:strokeLineCap="round"
+        android:strokeAlpha="0.65" />
+    <!-- Incoming track curve rising up-right -->
+    <path
+        android:pathData="M26,68 L46,68 C62,68 68,40 82,40"
+        android:strokeColor="#FFFFFF"
+        android:strokeWidth="6.5"
+        android:strokeLineCap="round" />
+    <!-- Center beat-sync node -->
+    <path
+        android:pathData="M54,48 L60,54 L54,60 L48,54 Z"
+        android:fillColor="#FFFFFF" />
+</vector>

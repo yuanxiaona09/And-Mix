@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS"
+        tools:ignore="ProtectedPermissions" />
+
+    <application
+        android:name="dev.amautomix.diagnostics.AutoMixApplication"
+        android:allowBackup="false"
+        android:description="@string/module_description"
+        android:enableOnBackInvokedCallback="true"
+        android:extractNativeLibs="false"
+        android:hasCode="true"
+        android:icon="@mipmap/ic_launcher"
+        android:label="And-Mix"
+        android:roundIcon="@mipmap/ic_launcher"
+        android:supportsRtl="true"
+        android:theme="@style/Theme.AutoMix.Coui">
+
+        <!-- No LAUNCHER icon: entry is exclusively inside Apple Music settings (or LSPosed manager). -->
+        <activity
+            android:name="dev.amautomix.diagnostics.SettingsActivity"
+            android:exported="true"
+            android:label="And-Mix"
+            android:launchMode="singleTop"
+            android:theme="@style/Theme.AutoMix.Coui" />
+
+        <provider
+            android:name="dev.amautomix.diagnostics.SettingsProvider"
+            android:authorities="dev.amautomix.experimental.settings"
+            android:exported="true" />
+
+        <provider
+            android:name="io.github.libxposed.service.XposedProvider"
+            android:authorities="dev.amautomix.experimental.XposedService"
+            android:exported="true" />
+    </application>
+</manifest>

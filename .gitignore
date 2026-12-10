@@ -1,0 +1,9 @@
+stage2/build/
+stage2/*.apk
+stage2/*.build.json
+stage2/android-gradle/.gradle/
+stage2/android-gradle/.kotlin/
+stage2/android-gradle/build/
+stage2/android-gradle/app/build/
+**/__pycache__/
+*.pyc
