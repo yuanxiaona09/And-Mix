@@ -9,6 +9,7 @@ import android.content.SharedPreferences
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.Handler
@@ -519,15 +520,20 @@ class AutoMixUiController(private val appContext: Context) {
         val token = "${System.currentTimeMillis()}_${System.nanoTime() and 0xFFFF}"
         val tempFile = SettingsProvider.prepareLogExport(appContext, token)
             ?: return "导出失败：无法创建临时导出文件。"
+        val exportUri = Uri.parse("content://${SettingsProvider.AUTHORITY}/log_export/$token")
         val latch = CountDownLatch(1)
         val replyOk = AtomicBoolean(false)
         val replyErr = AtomicReference<String?>(null)
+        val replyFile = AtomicReference<String?>(null)
+        val replyBytes = java.util.concurrent.atomic.AtomicLong(0L)
         val receiver = object : BroadcastReceiver() {
             override fun onReceive(context: Context, intent: Intent) {
                 if (ModuleSettings.ACTION_EXPORT_LOG_REPLY != intent.action) return
                 if (token != intent.getStringExtra(ModuleSettings.EXTRA_LOG_TOKEN)) return
                 replyOk.set(intent.getBooleanExtra(ModuleSettings.EXTRA_LOG_OK, false))
                 replyErr.set(intent.getStringExtra(ModuleSettings.EXTRA_LOG_ERROR))
+                replyFile.set(intent.getStringExtra(ModuleSettings.EXTRA_LOG_FILE))
+                replyBytes.set(intent.getLongExtra(ModuleSettings.EXTRA_LOG_BYTES, 0L))
                 latch.countDown()
             }
         }
@@ -539,6 +545,13 @@ class AutoMixUiController(private val appContext: Context) {
                 @Suppress("DEPRECATION")
                 appContext.registerReceiver(receiver, filter)
             }
+            runCatching {
+                appContext.grantUriPermission(
+                    "com.apple.android.music",
+                    exportUri,
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
             val req = Intent(ModuleSettings.ACTION_EXPORT_LOG)
                 .setPackage("com.apple.android.music")
                 .putExtra(ModuleSettings.EXTRA_LOG_TOKEN, token)
@@ -546,11 +559,21 @@ class AutoMixUiController(private val appContext: Context) {
 
             val received = latch.await(6L, TimeUnit.SECONDS)
             if (!received) {
-                return "导出失败：未收到 Apple Music 响应，请确认 Apple Music 正在运行且模块已激活。"
+                return "导出失败：未收到宿主应用响应，请确认其正在运行且模块已激活。"
             }
             if (!replyOk.get()) {
                 val err = replyErr.get()
-                return if (!err.isNullOrEmpty()) "导出失败：$err" else "导出失败：Apple Music 未生成诊断日志。"
+                return if (!err.isNullOrEmpty()) "导出失败：$err" else "导出失败：未生成诊断日志。"
+            }
+            val directFile = replyFile.get()
+            if (!directFile.isNullOrEmpty()) {
+                val bytes = replyBytes.get()
+                val sizeText = if (bytes >= 1024L * 1024L) {
+                    String.format(Locale.US, "%.2f MB", bytes / (1024.0 * 1024.0))
+                } else {
+                    String.format(Locale.US, "%.1f KB", bytes / 1024.0)
+                }
+                return "已导出：Download/$directFile（$sizeText）"
             }
             val fileLen = tempFile.length()
             if (!tempFile.isFile || fileLen <= 0L) {
@@ -581,6 +604,12 @@ class AutoMixUiController(private val appContext: Context) {
             return "导出失败：${failure.javaClass.simpleName} ${failure.message ?: ""}"
         } finally {
             runCatching { appContext.unregisterReceiver(receiver) }
+            runCatching {
+                appContext.revokeUriPermission(
+                    exportUri,
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or Intent.FLAG_GRANT_READ_URI_PERMISSION,
+                )
+            }
             SettingsProvider.clearLogExport(token)
             runCatching { tempFile.delete() }
         }

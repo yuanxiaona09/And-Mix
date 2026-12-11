@@ -38,6 +38,7 @@ public final class ModuleSettings {
     public static final String EXTRA_LOG_OK = "log_ok";
     public static final String EXTRA_LOG_ERROR = "log_error";
     public static final String EXTRA_LOG_BYTES = "log_bytes";
+    public static final String EXTRA_LOG_FILE = "log_file";
     public static final String EXTRA_EXCLUSIVE_ACTIVE = "exclusive_active";
     public static final String EXTRA_BITPERFECT_ACTIVE = "bitperfect_active";
     public static final String EXTRA_BP_DIRECT = "bp_direct";

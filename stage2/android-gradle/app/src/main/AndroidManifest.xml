@@ -29,7 +29,8 @@
         <provider
             android:name="dev.amautomix.diagnostics.SettingsProvider"
             android:authorities="dev.amautomix.experimental.settings"
-            android:exported="true" />
+            android:exported="true"
+            android:grantUriPermissions="true" />
 
         <provider
             android:name="io.github.libxposed.service.XposedProvider"

@@ -7899,23 +7899,72 @@ public final class TransitionDiagnostics extends XposedModule {
                     app.sendBroadcast(reply);
                     return;
                 }
-                var uri = android.net.Uri.parse("content://" + SettingsProvider.AUTHORITY + "/log_export/" + token);
-                long copied = 0L;
-                try (var in = new java.io.FileInputStream(src);
-                     var out = app.getContentResolver().openOutputStream(uri, "wt")) {
-                    if (out == null) {
-                        throw new java.io.IOException("openOutputStream returned null");
+                // Primary path: write directly to MediaStore.Downloads from inside the host process
+                // (requires zero Root, zero storage permission on Android 10+, and bypasses Android 11+
+                // cross-package ContentProvider visibility restrictions).
+                Throwable mediaStoreErr = null;
+                try {
+                    String stamp = new java.text.SimpleDateFormat("yyyyMMdd_HHmmss", java.util.Locale.US)
+                            .format(new java.util.Date());
+                    String fileName = "And-Mix_" + stamp + ".txt";
+                    var values = new android.content.ContentValues();
+                    values.put(android.provider.MediaStore.Downloads.DISPLAY_NAME, fileName);
+                    values.put(android.provider.MediaStore.Downloads.MIME_TYPE, "text/plain");
+                    values.put(android.provider.MediaStore.Downloads.RELATIVE_PATH,
+                            android.os.Environment.DIRECTORY_DOWNLOADS);
+                    var dlUri = app.getContentResolver().insert(
+                            android.provider.MediaStore.Downloads.EXTERNAL_CONTENT_URI, values);
+                    if (dlUri == null) {
+                        throw new java.io.IOException("MediaStore insert returned null");
                     }
-                    byte[] buf = new byte[16 * 1024];
-                    int n;
-                    while ((n = in.read(buf)) > 0) {
-                        out.write(buf, 0, n);
-                        copied += n;
+                    long copied = 0L;
+                    try (var in = new java.io.FileInputStream(src);
+                         var out = app.getContentResolver().openOutputStream(dlUri)) {
+                        if (out == null) {
+                            throw new java.io.IOException("MediaStore openOutputStream returned null");
+                        }
+                        byte[] buf = new byte[16 * 1024];
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            out.write(buf, 0, n);
+                            copied += n;
+                        }
+                        out.flush();
                     }
-                    out.flush();
+                    reply.putExtra(ModuleSettings.EXTRA_LOG_OK, true);
+                    reply.putExtra(ModuleSettings.EXTRA_LOG_FILE, fileName);
+                    reply.putExtra(ModuleSettings.EXTRA_LOG_BYTES, copied);
+                    app.sendBroadcast(reply);
+                    return;
+                } catch (Throwable err) {
+                    mediaStoreErr = err;
                 }
-                reply.putExtra(ModuleSettings.EXTRA_LOG_OK, true);
-                reply.putExtra(ModuleSettings.EXTRA_LOG_BYTES, copied);
+
+                // Fallback path: stream into module's SettingsProvider via granted URI permission.
+                try {
+                    var uri = android.net.Uri.parse("content://" + SettingsProvider.AUTHORITY + "/log_export/" + token);
+                    long copied = 0L;
+                    try (var in = new java.io.FileInputStream(src);
+                         var out = app.getContentResolver().openOutputStream(uri, "wt")) {
+                        if (out == null) {
+                            throw new java.io.IOException("openOutputStream returned null");
+                        }
+                        byte[] buf = new byte[16 * 1024];
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            out.write(buf, 0, n);
+                            copied += n;
+                        }
+                        out.flush();
+                    }
+                    reply.putExtra(ModuleSettings.EXTRA_LOG_OK, true);
+                    reply.putExtra(ModuleSettings.EXTRA_LOG_BYTES, copied);
+                } catch (Throwable providerErr) {
+                    Throwable cause = mediaStoreErr != null ? mediaStoreErr : providerErr;
+                    reply.putExtra(ModuleSettings.EXTRA_LOG_OK, false);
+                    reply.putExtra(ModuleSettings.EXTRA_LOG_ERROR,
+                            cause.getClass().getSimpleName() + ": " + cause.getMessage());
+                }
             } catch (Throwable failure) {
                 reply.putExtra(ModuleSettings.EXTRA_LOG_OK, false);
                 reply.putExtra(ModuleSettings.EXTRA_LOG_ERROR,
