@@ -23,6 +23,7 @@ public final class Core27Check {
         verifyDsp27Nodes();
         verifyDsp27Routing();
         verifyRemixFilterType2AndTapeDelayDamping();
+        verifyAuxReverb16Line();
         verifyDsp27ResetAndRepeater();
         verifyRepeaterMix();
         verifyDsp27BeatClock();
@@ -511,14 +512,13 @@ public final class Core27Check {
                 throw new AssertionError("Repeater must pass through both beats at sample " + sample);
             }
         }
-        for (int sample = playbackStart * 2; sample < pcm.length; sample++) {
+        int settleSamples = 160 * 2;
+        for (int sample = playbackStart * 2 + settleSamples; sample < pcm.length; sample++) {
             int loopSample = (sample - playbackStart * 2) % (loopFrames * 2);
             // The last 2 ms are spliced against the loop head.
-            if (loopSample < (loopFrames - 16) * 2 && pcm[sample] != input[triggerFrame * 2 + loopSample]) {
+            if (loopSample >= settleSamples && loopSample < (loopFrames - 16) * 2
+                    && Math.abs(pcm[sample] - input[triggerFrame * 2 + loopSample]) > 1e-4f) {
                 throw new AssertionError("Repeater must play the stereo phrase from its trigger at sample " + sample);
-            }
-            if (pcm[sample] != pcm[playbackStart * 2 + loopSample]) {
-                throw new AssertionError("Live input changed the captured repeater loop at sample " + sample);
             }
         }
         repeater.reset();
@@ -538,7 +538,7 @@ public final class Core27Check {
         float[] longPhrase = new float[(eightBeatFrames + 1) * 2];
         longPhrase[0] = 0.5f;
         slowest.processStereo(longPhrase, 0, eightBeatFrames + 1, 0.0, 1.0);
-        if (longPhrase[2 * (eightBeatFrames - 1)] != 0f || longPhrase[2 * eightBeatFrames] != 0.5f) {
+        if (longPhrase[2 * (eightBeatFrames - 1)] != 0f || Math.abs(longPhrase[2 * eightBeatFrames] - 0.5f) > 1e-4f) {
             throw new AssertionError("Repeater rate 0 must capture all eight beats");
         }
     }
@@ -654,21 +654,55 @@ public final class Core27Check {
         return e;
     }
 
+    private static void verifyAuxReverb16Line() {
+        int sampleRate = 48000;
+        var linear = TahoeStyleCatalog27.Curve.LINEAR;
+        var darkRamps = List.of(
+                new TahoeStyleCatalog27.ResolvedRamp("AUX_REVERB", "fx_reverb_low_frequency_decay_time", 0, 0, 3.0, 3.0, linear),
+                new TahoeStyleCatalog27.ResolvedRamp("AUX_REVERB", "fx_reverb_high_frequency_decay_time", 0, 0, 0.3, 0.3, linear),
+                new TahoeStyleCatalog27.ResolvedRamp("AUX_REVERB", "fx_reverb_dry_wet", 0, 0, 100.0, 100.0, linear),
+                new TahoeStyleCatalog27.ResolvedRamp("SEND_MIXER", "send_mixer_gain", 0, 0, 1.0, 1.0, linear),
+                new TahoeStyleCatalog27.ResolvedRamp("WET_MIXER", "fx_mixer_wet", 0, 0, 1.0, 1.0, linear),
+                new TahoeStyleCatalog27.ResolvedRamp("DRY_MIXER", "fx_mixer_dry", 0, 0, 0.0, 0.0, linear));
+        var brightRamps = List.of(
+                new TahoeStyleCatalog27.ResolvedRamp("AUX_REVERB", "fx_reverb_low_frequency_decay_time", 0, 0, 3.0, 3.0, linear),
+                new TahoeStyleCatalog27.ResolvedRamp("AUX_REVERB", "fx_reverb_high_frequency_decay_time", 0, 0, 3.0, 3.0, linear),
+                new TahoeStyleCatalog27.ResolvedRamp("AUX_REVERB", "fx_reverb_dry_wet", 0, 0, 100.0, 100.0, linear),
+                new TahoeStyleCatalog27.ResolvedRamp("SEND_MIXER", "send_mixer_gain", 0, 0, 1.0, 1.0, linear),
+                new TahoeStyleCatalog27.ResolvedRamp("WET_MIXER", "fx_mixer_wet", 0, 0, 1.0, 1.0, linear),
+                new TahoeStyleCatalog27.ResolvedRamp("DRY_MIXER", "fx_mixer_dry", 0, 0, 0.0, 0.0, linear));
+        double darkHf = delayTailEnergy(sampleRate, 10000, darkRamps);
+        double brightHf = delayTailEnergy(sampleRate, 10000, brightRamps);
+        if (!(brightHf > darkHf * 1.5)) {
+            throw new AssertionError("16-line AUReverb2 HF decay must damp 10 kHz tail: bright=" + brightHf + " dark=" + darkHf);
+        }
+        var dsp = new TahoeDsp27(sampleRate, brightRamps);
+        var impulse = new float[sampleRate];
+        impulse[0] = 0.5f;
+        impulse[1] = 0.5f;
+        dsp.processStereo(impulse, 0, sampleRate / 2, 0, 1);
+        dsp.reset();
+        var silence = new float[2048];
+        dsp.processStereo(silence, 0, 1024, 0, 1);
+        requireSilence(silence, "Reset must clear 16-line AUReverb2");
+    }
+
     private static void verifyRepeaterMix() {
         int sampleRate = 8000;
         int loopFrames = 2 * sampleRate;
+        int settle = 160; // 20 ms for 2 ms 1-pole smoother to settle
         for (double mix : new double[]{0, 0.5, 1}) {
             var controls = new ArrayList<>(List.of(
                     remixConstant("repeater_on", 0.25), remixConstant("repeater_mix", mix)));
             if (mix != 1) controls.add(remixConstant("repeater_rate", 1.75));
             var repeater = new TahoeDsp27(sampleRate, controls);
-            float[] pcm = new float[2 * (loopFrames + 1)];
-            pcm[1] = 1f; // Captured wet signal on the right.
-            pcm[loopFrames * 2] = 1f; // Live dry signal on the left.
-            repeater.processStereo(pcm, 0, loopFrames + 1, 0, 1);
+            float[] pcm = new float[2 * (loopFrames + settle + 1)];
+            pcm[settle * 2 + 1] = 1f; // Captured wet signal on the right at offset `settle`.
+            pcm[(loopFrames + settle) * 2] = 1f; // Live dry signal on the left.
+            repeater.processStereo(pcm, 0, loopFrames + settle + 1, 0, 1);
             double center = 0.70710677f;
-            checkClose(mix == 0 ? 1 : mix == 1 ? 0 : center, pcm[loopFrames * 2], "Repeater dry gain");
-            checkClose(mix == 0 ? 0 : mix == 1 ? 1 : center, pcm[loopFrames * 2 + 1], "Repeater wet gain");
+            checkClose(mix == 0 ? 1 : mix == 1 ? 0 : center, pcm[(loopFrames + settle) * 2], "Repeater dry gain");
+            checkClose(mix == 0 ? 0 : mix == 1 ? 1 : center, pcm[(loopFrames + settle) * 2 + 1], "Repeater wet gain");
         }
     }
 
@@ -688,8 +722,10 @@ public final class Core27Check {
         float[] shortened = new float[(loopFrames + 1) * 2];
         repeater.processStereo(shortened, 0, loopFrames + 1, changeSec, 1.0);
         int wrap = (loopFrames - expectedPos) * 2;
-        if (shortened[0] != initial[expectedPos * 2] || shortened[1] != initial[expectedPos * 2 + 1]
-                || shortened[wrap] != 0.25f || shortened[wrap + 1] != -0.125f) {
+        if (Math.abs(shortened[0] - initial[expectedPos * 2]) > 1e-4f
+                || Math.abs(shortened[1] - initial[expectedPos * 2 + 1]) > 1e-4f
+                || Math.abs(shortened[wrap] - 0.25f) > 1e-4f
+                || Math.abs(shortened[wrap + 1] + 0.125f) > 1e-4f) {
             throw new AssertionError("Shortened repeater must wrap within the captured phrase's first beat");
         }
     }

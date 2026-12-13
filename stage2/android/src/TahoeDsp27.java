@@ -69,8 +69,8 @@ final class TahoeDsp27 {
     private float auxDelayLpR = 0f;
     private float auxDelayTimeSmoothed = -1f;
 
-    // AUX_REVERB (4-line Hadamard FDN stereo reverb)
-    private final SimpleFdnReverb auxReverb;
+    // AUX_REVERB (16-line Hadamard FDN stereo AUReverb2, ported from reverb_stereo.c)
+    private final AppleReverb2 auxReverb;
 
     // AURemixFX sub-modules
     private final Biquad rxFilterA = new Biquad();
@@ -84,6 +84,8 @@ final class TahoeDsp27 {
     private int repLastRate = -1;
     private int repLoopLen = 1;
     private int repLoopPos = 0;
+    private float repDrySmoothed = 1.0f;
+    private float repWetSmoothed = 0.0f;
 
     private double gaterPhase = 0.0;
     private int noiseSeed = 0x13579BDF;
@@ -135,7 +137,7 @@ final class TahoeDsp27 {
             this.auxDelayL = null;
             this.auxDelayR = null;
         }
-        this.auxReverb = hasAuxReverb ? new SimpleFdnReverb(this.sampleRate) : null;
+        this.auxReverb = hasAuxReverb ? new AppleReverb2(this.sampleRate) : null;
 
         if (hasRemixFx) {
             if (!repeaterControls.isEmpty()) {
@@ -188,6 +190,8 @@ final class TahoeDsp27 {
             repLastRate = -1;
             repLoopLen = 1;
             repLoopPos = 0;
+            repDrySmoothed = 1.0f;
+            repWetSmoothed = 0.0f;
         }
         gaterPhase = 0.0;
         flangerPhase = 0.0;
@@ -351,12 +355,12 @@ final class TahoeDsp27 {
             auxDelayMix = (float) clamp(eval("fx_delay_dry_wet", songSec, 0.0) / 100.0, 0.0, 1.0);
             if (auxDelayTimeSmoothed < 0f) auxDelayTimeSmoothed = auxDelayTargetSec;
         }
-        float auxRevMix = 1.0f;
         if (hasAuxReverb && auxReverb != null) {
             double hfDecay = clamp(eval("fx_reverb_high_frequency_decay_time", songSec, 0.5), 0.1, 20.0);
             double lfDecay = clamp(eval("fx_reverb_low_frequency_decay_time", songSec, 1.0), 0.1, 20.0);
-            auxRevMix = (float) clamp(eval("fx_reverb_dry_wet", songSec, 0.0) / 100.0, 0.0, 1.0);
-            auxReverb.setDecay((float) (0.5 * (hfDecay + lfDecay)));
+            float auxRevWetPct = (float) clamp(eval("fx_reverb_dry_wet", songSec, 0.0), 0.0, 100.0);
+            float auxRevGainDb = (float) clamp(eval("fx_reverb_gain", songSec, 0.0), -24.0, 24.0);
+            auxReverb.setParams((float) lfDecay, (float) hfDecay, auxRevWetPct, auxRevGainDb);
         }
 
         double gaterInc = TWO_PI / (lfoPeriodBeats(rxGateRate) * beatFrames);
@@ -369,6 +373,7 @@ final class TahoeDsp27 {
         boolean hasRepeater = !repeaterControls.isEmpty();
 
         float rxDelayLpAlpha = (float) (1.0 - Math.exp(-TWO_PI * Math.min(8000.0, sampleRate * 0.45) / sampleRate));
+        float repSmoothAlpha = (float) (1.0 - Math.exp(-1.0 / Math.max(1.0, sampleRate * 0.002)));
         for (int i = 0; i < frames; i++) {
             float l = pcm[base + i * 2] * playerGain;
             float r = pcm[base + i * 2 + 1] * playerGain;
@@ -394,6 +399,12 @@ final class TahoeDsp27 {
                 // Repeater capture + loop playback
                 if (hasRepeater) {
                     updateRepeater(frameSongSec, beatFrames);
+                    float targetDry = repActive ? rxRepDry : 1.0f;
+                    float targetWet = repActive ? rxRepWet : 0.0f;
+                    repDrySmoothed += repSmoothAlpha * (targetDry - repDrySmoothed + 1e-10f);
+                    repWetSmoothed += repSmoothAlpha * (targetWet - repWetSmoothed + 1e-10f);
+                    if (Math.abs(targetDry - repDrySmoothed) < 1e-5f) repDrySmoothed = targetDry;
+                    if (Math.abs(targetWet - repWetSmoothed) < 1e-5f) repWetSmoothed = targetWet;
                     if (repCapturing) {
                         repBufL[repCapturePos] = l;
                         repBufR[repCapturePos] = r;
@@ -415,8 +426,8 @@ final class TahoeDsp27 {
                         }
                         repLoopPos++;
                         if (repLoopPos >= repLoopLen) repLoopPos = 0;
-                        l = l * rxRepDry + rl * rxRepWet;
-                        r = r * rxRepDry + rr * rxRepWet;
+                        l = l * repDrySmoothed + rl * repWetSmoothed;
+                        r = r * repDrySmoothed + rr * repWetSmoothed;
                     }
                 }
                 // Gater
@@ -513,8 +524,8 @@ final class TahoeDsp27 {
 
                 if (hasAuxReverb && auxReverb != null) {
                     auxReverb.processSample(wetL, wetR);
-                    wetL = wetL * (1.0f - auxRevMix) + auxReverb.outL * auxRevMix;
-                    wetR = wetR * (1.0f - auxRevMix) + auxReverb.outR * auxRevMix;
+                    wetL = auxReverb.outL;
+                    wetR = auxReverb.outR;
                 }
 
                 wetL = lp2.processL(hp2.processL(wetL));
@@ -777,6 +788,149 @@ final class TahoeDsp27 {
 
             outL = (damp[0] + damp[2]) * 0.5f;
             outR = (damp[1] + damp[3]) * 0.5f;
+        }
+    }
+
+    /** 16-line Hadamard FDN stereo reverb (1:1 port of reverb_stereo.c / AUReverb2). */
+    private static final class AppleReverb2 {
+        private final float[][] samples = new float[16][];
+        private final int[] mask = new int[16];
+        private final int[] readFrame = new int[16];
+        private final int[] writeFrame = new int[16];
+        private final int[] lengths = new int[16];
+        private final float[] history = new float[16];
+        private final float[] historyGain = new float[16];
+        private final float[] ringGain = new float[16];
+        private final double[] delaySeconds = new double[16];
+        private final float[] lanes = new float[16];
+        private float normalizedWetGain = 1.0f;
+        private float wetGain = 1.0f;
+        private float wetFraction = 0.0f;
+        private float currentGain = 1.0f;
+        private float previousGain = 0.0f;
+        private float previousLeft = 0.0f;
+        private float previousRight = 0.0f;
+        private float lastLowDecay = Float.NaN;
+        private float lastHighDecay = Float.NaN;
+        float outL = 0f;
+        float outR = 0f;
+
+        AppleReverb2(int sr) {
+            int[] draws = new int[14];
+            int[] state = new int[31];
+            state[0] = 1;
+            for (int i = 1; i < 31; i++) {
+                int prev = state[i - 1];
+                if (prev == 0) prev = 123459876;
+                int val = (int) ((long) prev * 16807L % 2147483647L);
+                if (val < 0) val += 2147483647;
+                state[i] = val;
+            }
+            for (int i = 0; i < 310 + 14; i++) {
+                int front = (i + 3) % 31;
+                state[front] += state[i % 31];
+                if (i >= 310) draws[i - 310] = state[front] >>> 1;
+            }
+            float minimum = 0.008f;
+            float maximum = 0.05f;
+            double spacing = Math.pow(maximum / minimum, 1.0 / 15.0);
+            lengths[0] = nextPrime((int) (sr * (double) minimum + 0.5));
+            lengths[15] = nextPrime((int) (sr * (double) maximum + 0.5));
+            double seconds = minimum;
+            for (int i = 1; i < 15; i++) {
+                seconds *= spacing;
+                double jitter = ((double) draws[i - 1] / 2147483647.0 - 0.5) * 0.8;
+                float adjusted = (float) (seconds * Math.pow(spacing, jitter));
+                lengths[i] = nextPrime((int) (sr * (double) adjusted + 0.5));
+            }
+            for (int i = 1; i < 16; i++) {
+                if (lengths[i] == lengths[i - 1]) lengths[i] = nextPrime(lengths[i] + 1);
+            }
+            for (int i = 0; i < 16; i++) {
+                int cap = Integer.highestOneBit(lengths[i] - 1) << 1;
+                if (cap < 2) cap = 2;
+                samples[i] = new float[cap];
+                mask[i] = cap - 1;
+                delaySeconds[i] = (double) lengths[i] / sr;
+            }
+            reset();
+        }
+
+        void reset() {
+            for (int i = 0; i < 16; i++) {
+                Arrays.fill(samples[i], 0f);
+                readFrame[i] = (-lengths[i]) & mask[i];
+                writeFrame[i] = 0;
+                history[i] = 0f;
+            }
+            previousLeft = 0f;
+            previousRight = 0f;
+            outL = 0f;
+            outR = 0f;
+        }
+
+        void setParams(float lowDecay, float highDecay, float wetPercent, float gainDb) {
+            if (lowDecay != lastLowDecay || highDecay != lastHighDecay) {
+                lastLowDecay = lowDecay;
+                lastHighDecay = highDecay;
+                float shorter = Math.min(highDecay, lowDecay);
+                double ratio = (double) (lowDecay / shorter);
+                double damping = 1.0 - ratio * ratio;
+                float total = 0f;
+                for (int i = 0; i < 16; i++) {
+                    double exponent = (delaySeconds[i] * -3.0) / (double) lowDecay;
+                    double decay = Math.max(Math.pow(10.0, exponent), 0.0001);
+                    double hg = Math.min(0.99, damping * (exponent * 0.575646273248512));
+                    double rg = decay * (1.0 - hg);
+                    historyGain[i] = (float) hg;
+                    ringGain[i] = (float) (rg * 0.25);
+                    total += ringGain[i];
+                }
+                normalizedWetGain = 1.0f / total;
+                double shorterRatio = (double) (shorter / lowDecay);
+                float projection = (float) ((1.0 - shorterRatio) / (shorterRatio + 1.0));
+                currentGain = (float) (1.0 / (1.0 - (double) projection));
+                previousGain = -(projection * currentGain);
+            }
+            wetGain = (float) Math.pow(10.0, gainDb * 0.05f) * normalizedWetGain;
+            wetFraction = wetPercent * 0.01f;
+        }
+
+        void processSample(float dryL, float dryR) {
+            for (int i = 0; i < 16; i++) {
+                float read = samples[i][readFrame[i]++ & mask[i]];
+                lanes[i] = read * ringGain[i] + historyGain[i] * history[i];
+                history[i] = lanes[i];
+            }
+            for (int span = 1; span < 16; span <<= 1) {
+                for (int group = 0; group < 16; group += span << 1) {
+                    for (int i = group; i < group + span; i++) {
+                        float a = lanes[i];
+                        float b = lanes[i + span];
+                        lanes[i] = a + b;
+                        lanes[i + span] = a - b;
+                    }
+                }
+            }
+            float wetL = (lanes[1] * currentGain + previousGain * previousLeft) * wetGain;
+            float wetR = (lanes[2] * currentGain + previousGain * previousRight) * wetGain;
+            previousLeft = lanes[1];
+            previousRight = lanes[2];
+            outL = dryL + (wetL - dryL) * wetFraction;
+            outR = dryR + (wetR - dryR) * wetFraction;
+            float excitation = (dryL + dryR) * 0.5f;
+            for (int i = 0; i < 16; i++) {
+                samples[i][writeFrame[i]++ & mask[i]] = clampAudio(excitation + lanes[i]);
+            }
+        }
+
+        private static int nextPrime(int frames) {
+            if (frames <= 2) return 2;
+            for (int c = frames | 1;; c += 2) {
+                int d = 3;
+                while (d <= c / d && c % d != 0) d += 2;
+                if (d > c / d) return c;
+            }
         }
     }
 }
