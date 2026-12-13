@@ -530,11 +530,11 @@ final class TahoePlanner27 {
         return hash;
     }
 
-    /** 26B131 {@code 0x2b5efb8e0}: deterministic per-pair selector seed computed as
-     *  {@code DJB2(String(round(outExpectedSec * 1000)) + String(round(inExpectedSec * 1000)))}. */
+    /** 26B131 {@code 0x2b5efb8e0} rounds durations to even milliseconds on ties, then
+     *  concatenates and hashes the rounded values with DJB2. */
     static long pairSelectorSeed(double leadExpectedSeconds, double followExpectedSeconds) {
-        long outMs = Math.round(leadExpectedSeconds * 1000.0);
-        long inMs = Math.round(followExpectedSeconds * 1000.0);
+        long outMs = (long) Math.rint(leadExpectedSeconds * 1000.0);
+        long inMs = (long) Math.rint(followExpectedSeconds * 1000.0);
         return djb2Hash(outMs + "" + inMs);
     }
 

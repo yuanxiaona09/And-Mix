@@ -21,7 +21,9 @@ public final class Core27Check {
         verifyGenreTablesAndDjb2();
         verifyFrozenDspRecipeAndGain();
         verifyDsp27Nodes();
+        verifyDsp27Routing();
         verifyDsp27ResetAndRepeater();
+        verifyRepeaterMix();
         verifyDsp27BeatClock();
         verifySettingsModes();
         if (args.length > 0) {
@@ -201,6 +203,11 @@ public final class Core27Check {
         if (h1 != h2 || h1 == 5381L) {
             throw new AssertionError("DJB2 hash must be deterministic and non-trivial");
         }
+        // These durations are exactly representable and give 62.5 and 187.5 ms.
+        if (TahoePlanner27.pairSelectorSeed(0.0625, 0.1875) != TahoePlanner27.djb2Hash("62188")
+                || TahoePlanner27.pairSelectorSeed(0.1875, 0.0625) != TahoePlanner27.djb2Hash("18862")) {
+            throw new AssertionError("Selector duration ties must round to even before hashing");
+        }
     }
 
     private static void verifyFrozenDspRecipeAndGain() {
@@ -310,7 +317,10 @@ public final class Core27Check {
                 .findFirst().orElseThrow();
         // Style 15 at 150 BPM uses a 75 BPM delay beat, or 0.8 seconds.
         checkClose(0.8, delay.startValue(), "resolved dynamic beat length");
-        var dsp = new TahoeDsp27(8000, List.of(delay));
+        var dsp = new TahoeDsp27(8000, List.of(delay,
+                constant("AUX_DELAY", "fx_delay_dry_wet", 100),
+                constant("FX_MIXER", "fx_mixer_dry", 0),
+                constant("FX_MIXER", "fx_mixer_wet", 1)));
         var pcm = new float[2 * 6401];
         pcm[0] = 1;
         dsp.processStereo(pcm, 0, 6401, delay.startSec(), 1.0);
@@ -341,38 +351,61 @@ public final class Core27Check {
     }
 
     private static void verifyDsp27BeatClock() {
+        double[] nativeLfoBeats = {64, 32, 16, 8, 4, 2, 4.0 / 3, 1,
+                2.0 / 3, 0.5, 1.0 / 3, 0.25, 1.0 / 6, 0.125, 1.0 / 12, 0.0625};
+        for (int index = 0; index < nativeLfoBeats.length; index++) {
+            checkClose(nativeLfoBeats[index], TahoeDsp27.lfoPeriodBeats(index), "LFO beats at slot " + index);
+        }
+        double[] firstTapeDelayBeats = {4, 3, 8.0 / 3};
+        for (int index = 0; index < 24; index++) {
+            checkClose(firstTapeDelayBeats[index % 3] / (1 << (index / 3)),
+                    TahoeDsp27.tapeDelayBeats(index), "TapeDelay beats at slot " + index);
+        }
+
         var style = TahoeStyleCatalog27.byId(18);
         var recipe = TahoeStyleCatalog27.resolveLaneRamps(style, true, 10.0, 18.0, 120.0, 0.5);
         var sync = recipe.stream().filter(r -> "remixfx_lfo_phase_sync".equals(r.parameterId()))
                 .findFirst().orElseThrow();
         var gateControls = List.of(
-                remixConstant("gater_on", 1), remixConstant("gater_depth", 1), remixConstant("gater_rate", 2));
+                remixConstant("gater_on", 1), remixConstant("gater_depth", 1),
+                remixConstant("gater_rate", 7), remixConstant("gater_noise_level", 0));
         var synced = new ArrayList<>(gateControls);
         synced.add(sync);
-        var dsp = new TahoeDsp27(8000, synced);
-        float[] closed = new float[512];
-        Arrays.fill(closed, 1f);
-        // The renderer joins 0.375 song seconds after the 0.5s cycle origin.
-        dsp.processStereo(closed, 0, 256, 10.375, 2.0);
-        if (closed[510] > 0.01f) throw new AssertionError("Synced gater must join the closed half-cycle");
-        dsp.reset();
-        float[] open = new float[512];
-        Arrays.fill(open, 1f);
-        dsp.processStereo(open, 0, 256, 10.0, 2.0);
-        if (open[510] != 1f) throw new AssertionError("LFO phase must start at zero on the recipe write");
-        var free = new TahoeDsp27(8000, gateControls);
-        Arrays.fill(open, 1f);
-        free.processStereo(open, 0, 256, 10.375, 2.0);
-        if (open[510] != 1f) throw new AssertionError("Gater without phase sync must free-run");
+        var curve = TahoeStyleCatalog27.Curve.LINEAR;
+        synced.add(new TahoeStyleCatalog27.ResolvedRamp("REMIX_FX", "remixfx_lfo_phase_sync",
+                10.875, 10.875, 1, 0, curve));
+        synced.add(new TahoeStyleCatalog27.ResolvedRamp("REMIX_FX", "remixfx_lfo_phase_sync",
+                11.375, 11.375, 0, 0.25, curve));
+        int sampleRate = 8000;
+        var dsp = new TahoeDsp27(sampleRate, synced);
+        var pcmAt2x = new float[2 * 6001];
+        Arrays.fill(pcmAt2x, 1f);
+        dsp.processStereo(pcmAt2x, 0, 6001, 9.875, 2.0);
+        var reference = new float[2 * 4000];
+        Arrays.fill(reference, 1f);
+        new TahoeDsp27(sampleRate, gateControls).processStereo(reference, 0, 4000, 0.0, 1.0);
+        // The first sync is on frame 500, between sub-block boundaries.
+        for (int frame = 0; frame < 4000; frame++) {
+            checkClose(reference[frame * 2], pcmAt2x[(frame + 500) * 2], "LFO follows rendered frames");
+        }
+        checkClose(reference[499 * 2], pcmAt2x[499 * 2], "LFO preroll");
+        // At 2x, the zero write is at frame 4000 and the next positive write at 6000.
+        checkClose(reference[3500 * 2], pcmAt2x[4000 * 2], "Falling edge must preserve phase");
+        checkClose(reference[1499 * 2], pcmAt2x[5999 * 2], "LFO continues after falling edge");
+        checkClose(reference[0], pcmAt2x[6000 * 2], "LFO resets at second rising edge");
+        checkClose(0.5, reference[0], "Gater pulse midpoint");
+        checkClose(1, reference[1000 * 2], "Gater one-beat positive peak");
+        checkClose(0, reference[3000 * 2], "Gater one-beat negative peak");
+        checkClose(0, gaterNoise(0), "Gater noise at zero level");
+        checkClose(gaterNoise(1) * Math.pow(10.0, -1.5), gaterNoise(0.5), "Gater noise gain");
 
         var echo = new TahoeDsp27(8000, List.of(sync, remixConstant("delay_on", 1),
-                remixConstant("delay_rate", 2), remixConstant("delay_level", 1),
-                remixConstant("delay_feedback", 0)));
-        float[] pcm = new float[2 * 2001];
+                remixConstant("delay_level", 1)));
+        float[] pcm = new float[2 * 1501];
         pcm[0] = 1;
-        echo.processStereo(pcm, 0, 2001, 10, 2);
-        if (pcm[2 * 1999] != 0 || pcm[2 * 2000] != 1f) {
-            throw new AssertionError("Remix delay beat must occupy 2000 frames at 2x playback");
+        echo.processStereo(pcm, 0, 1501, 10, 2);
+        if (pcm[2 * 1499] != 0 || pcm[2 * 1500] != 1f) {
+            throw new AssertionError("Default TapeDelay tap must occupy 0.375 beats (1500 rendered frames)");
         }
 
         var repeatOn = new TahoeStyleCatalog27.ResolvedRamp("REMIX_FX", "remixfx_repeater_on",
@@ -381,14 +414,25 @@ public final class Core27Check {
         float[] repeated = new float[2 * 501];
         repeated[0] = 0.5f;
         repeater.processStereo(repeated, 0, 501, 10, 2.0);
-        if (repeated[0] != 0.5f || repeated[498] != 0f
-                || repeated[500] != 0.5f || repeated[1000] != 0.5f) {
-            throw new AssertionError("Synced repeater must capture and wrap after 250 frames at 2x");
+        if (repeated[0] != 0.5f || repeated[998] != 0f || repeated[1000] != 0.5f) {
+            throw new AssertionError("Repeater must capture 500 rendered frames at the selected rate");
         }
     }
 
+    private static float gaterNoise(double noiseLevel) {
+        var dsp = new TahoeDsp27(8000, List.of(remixConstant("gater_on", 1), remixConstant("gater_depth", 0),
+                remixConstant("gater_noise_cutoff", 1), remixConstant("gater_noise_level", noiseLevel)));
+        var pcm = new float[2];
+        dsp.processStereo(pcm, 0, 1, 0, 1);
+        return pcm[0];
+    }
+
     private static TahoeStyleCatalog27.ResolvedRamp remixConstant(String parameter, double value) {
-        return new TahoeStyleCatalog27.ResolvedRamp("REMIX_FX", "remixfx_" + parameter,
+        return constant("REMIX_FX", "remixfx_" + parameter, value);
+    }
+
+    private static TahoeStyleCatalog27.ResolvedRamp constant(String instruction, String parameter, double value) {
+        return new TahoeStyleCatalog27.ResolvedRamp(instruction, parameter,
                 0, 0, value, value, TahoeStyleCatalog27.Curve.LINEAR);
     }
 
@@ -425,8 +469,10 @@ public final class Core27Check {
     private static void verifyDsp27ResetAndRepeater() {
         int sampleRate = 8000;
         var linear = TahoeStyleCatalog27.Curve.LINEAR;
-        var delay = new TahoeDsp27(sampleRate, List.of(new TahoeStyleCatalog27.ResolvedRamp(
-                "AUX_DELAY", "fx_delay_delay_time", 0, 0, 0.01, 0.01, linear)));
+        var delay = new TahoeDsp27(sampleRate, List.of(
+                constant("AUX_DELAY", "fx_delay_delay_time", 0.01),
+                constant("AUX_DELAY", "fx_delay_dry_wet", 100),
+                constant("FX_MIXER", "fx_mixer_wet", 1)));
         float[] impulse = {1f, -0.5f};
         delay.processStereo(impulse.clone(), 0, 1, 0.0, 1.0);
         float[] echo = new float[256 * 2];
@@ -493,6 +539,91 @@ public final class Core27Check {
         slowest.processStereo(longPhrase, 0, eightBeatFrames + 1, 0.0, 1.0);
         if (longPhrase[2 * (eightBeatFrames - 1)] != 0f || longPhrase[2 * eightBeatFrames] != 0.5f) {
             throw new AssertionError("Repeater rate 0 must capture all eight beats");
+        }
+    }
+
+    private static void verifyDsp27Routing() {
+        int sampleRate = 48000;
+        var hp = constant("FX_HI_PASS", "fx_hp_cutoff_frequency", 500);
+        var lp = constant("FX_LOW_PASS", "fx_lp_cutoff_frequency", 2000);
+        var player = constant("PLAYER", "player_gain", 0.5);
+        var send = constant("SEND_MIXER", "send_mixer_gain", 0.5);
+        var dry = constant("FX_MIXER", "fx_mixer_dry", 0.25);
+        var wet = constant("FX_MIXER", "fx_mixer_wet", 1);
+        var receive = constant("RECEIVE_MIXER", "out_gain", 0.5);
+
+        float[] impulse = {1f, -1f};
+        new TahoeDsp27(sampleRate, List.of(player, dry, receive)).processStereo(impulse, 0, 1, 0, 1);
+        checkClose(0.0625, impulse[0], "Gain3 without aux automation");
+        checkClose(-0.0625, impulse[1], "Stereo dry branch");
+        var noWetGain = List.of(hp, lp, constant("AUX_DELAY", "fx_delay_dry_wet", 100));
+        checkClose(1.0, toneGain(sampleRate, 1000, noWetGain), "Default Gain4 mutes the return");
+
+        var wetOnly = List.of(hp, lp, send, constant("FX_MIXER", "fx_mixer_dry", 0), wet);
+        double passband = toneGain(sampleRate, 1000, wetOnly);
+        if (passband < 0.4 || toneGain(sampleRate, 100, wetOnly) > 0.05
+                || toneGain(sampleRate, 8000, wetOnly) > 0.05) {
+            throw new AssertionError("Wet return must apply both HP2 and LP2 after Gain2");
+        }
+        var both = new TahoeDsp27(sampleRate, List.of(hp, lp, player, send, dry, wet, receive));
+        var filtered = new TahoeDsp27(sampleRate, wetOnly);
+        float[] wetImpulse = {1f, -1f};
+        filtered.processStereo(wetImpulse, 0, 1, 0, 1);
+        impulse = new float[]{1f, -1f};
+        both.processStereo(impulse, 0, 1, 0, 1);
+        checkClose((0.25 + wetImpulse[0]) * 0.25, impulse[0], "Receive gain after summing dry and wet");
+        checkClose(-impulse[0], impulse[1], "Stereo wet return");
+        both.reset();
+        float[] tail = new float[128];
+        both.processStereo(tail, 0, tail.length / 2, 0, 1);
+        requireSilence(tail, "Reset must clear HP2 and LP2");
+
+        var eq = List.of(constant("FILTER", "Fcf1", 1000), constant("FILTER", "Fcg1", 6),
+                constant("FILTER", "Fbw1", 2));
+        double peak = toneGain(sampleRate, 1000, eq);
+        if (peak < 1.98 || peak > 2.01 || toneGain(sampleRate, 100, eq) > 1.05) {
+            throw new AssertionError("AUFilter must peak at Fcf1 with Fcg1 dB of boost");
+        }
+        var eqDsp = new TahoeDsp27(sampleRate, eq);
+        eqDsp.processStereo(new float[]{1f, -1f}, 0, 1, 0, 1);
+        eqDsp.reset();
+        eqDsp.processStereo(tail, 0, tail.length / 2, 0, 1);
+        requireSilence(tail, "Reset must clear AUFilter");
+    }
+
+    private static double toneGain(int sampleRate, double frequency, List<TahoeStyleCatalog27.ResolvedRamp> ramps) {
+        int frames = sampleRate / 5;
+        var tone = new float[frames * 2];
+        double inputEnergy = 0;
+        for (int i = 0; i < frames; i++) {
+            float sample = (float) Math.sin(2 * Math.PI * frequency * i / sampleRate);
+            tone[i * 2] = sample;
+            if (i >= frames / 2) inputEnergy += sample * sample;
+        }
+        new TahoeDsp27(sampleRate, ramps).processStereo(tone, 0, frames, 0, 1);
+        double outputEnergy = 0;
+        for (int i = frames / 2; i < frames; i++) {
+            float sample = tone[i * 2];
+            outputEnergy += sample * sample;
+        }
+        return Math.sqrt(outputEnergy / inputEnergy);
+    }
+
+    private static void verifyRepeaterMix() {
+        int sampleRate = 8000;
+        int loopFrames = 2 * sampleRate;
+        for (double mix : new double[]{0, 0.5, 1}) {
+            var controls = new ArrayList<>(List.of(
+                    remixConstant("repeater_on", 0.25), remixConstant("repeater_mix", mix)));
+            if (mix != 1) controls.add(remixConstant("repeater_rate", 1.75));
+            var repeater = new TahoeDsp27(sampleRate, controls);
+            float[] pcm = new float[2 * (loopFrames + 1)];
+            pcm[1] = 1f; // Captured wet signal on the right.
+            pcm[loopFrames * 2] = 1f; // Live dry signal on the left.
+            repeater.processStereo(pcm, 0, loopFrames + 1, 0, 1);
+            double center = 0.70710677f;
+            checkClose(mix == 0 ? 1 : mix == 1 ? 0 : center, pcm[loopFrames * 2], "Repeater dry gain");
+            checkClose(mix == 0 ? 0 : mix == 1 ? 1 : center, pcm[loopFrames * 2 + 1], "Repeater wet gain");
         }
     }
 
