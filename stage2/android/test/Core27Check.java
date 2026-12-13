@@ -28,6 +28,7 @@ public final class Core27Check {
         verifyRepeaterMix();
         verifyStyle18RepeaterFilteredByFilterA();
         verifyPlacementTimingBounds();
+        verifyDance26B131Scoring();
         verifyDsp27BeatClock();
         verifySettingsModes();
         if (args.length > 0) {
@@ -783,6 +784,22 @@ public final class Core27Check {
         var tooEarlyOut = new TahoeDuration.Candidate(0, 100.0, 0, 16, 120.0, 16);
         if (TahoePlanner27.fitsPlacement(tooEarlyOut, validIn, 10.5, 239.0, 200.2)) {
             throw new AssertionError("Outgoing region violating minimumOutgoingStart/End must be rejected");
+        }
+    }
+
+    private static void verifyDance26B131Scoring() {
+        double endpointDiff = 150.0;
+        double s17 = TahoePlanner27.combineScore(75.0, false, 1.0, endpointDiff);
+        if (Math.abs(s17 - 75.15) > 1e-9) {
+            throw new AssertionError("Style 17 score mismatch: " + s17);
+        }
+        double s19Vocals = TahoePlanner27.combineScore(17.0, true, Double.NaN, endpointDiff);
+        if (Math.abs(s19Vocals - (17.0 * 0.75 + 0.15)) > 1e-9) {
+            throw new AssertionError("Style 19 vocal score mismatch: " + s19Vocals);
+        }
+        double s19NoVocals = TahoePlanner27.combineScore(17.0, false, Double.NaN, endpointDiff);
+        if (Math.abs(s19NoVocals - 17.15) > 1e-9) {
+            throw new AssertionError("Style 19 clean score mismatch: " + s19NoVocals);
         }
     }
 

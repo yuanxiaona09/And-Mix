@@ -463,17 +463,11 @@ final class TahoePlanner27 {
             int loudnessCount,
             ByteBuffer vocalMap,
             int vocalCount) {
-        if (styleId == 17 || styleId == 19) {
-            // Dance factor extraction is still open. Preserve its existing scoring.
-            double vocalPenalty = computeVocalPenalty(outgoing, incoming, leadVocals, followVocals);
-            double lateBias = Math.max(0.0, outgoing.end() - scaledIncoming.end()) / 60.0;
-            double keyBonus = tonalityTag >= 0 ? 1.15 : 0.85;
-                return styleId == 17 ? (75.0 + lateBias * 2.0) * vocalPenalty * keyBonus
-                        : (17.0 + lateBias * 2.0) * vocalPenalty;
-        }
         // 26B131 smart_40m.log L3777-L3785: Style 9 (BM - Filter expansion) requires
         // compatible tonalities; incompatible or unavailable tonality scores 0.0.
-        if (styleId == 9 && tonalityTag <= 0) {
+        // 26B131 BeatMatchedDanceStylingStrategy (0x2b5eac3a4): Style 17 also requires
+        // compatible tonalities (0x2b5eacac0).
+        if ((styleId == 9 || styleId == 17) && tonalityTag <= 0) {
             return 0.0;
         }
         // Map sampling uses the existing native projections pending confirmation of
@@ -484,6 +478,14 @@ final class TahoePlanner27 {
         double ratio = loudnessCount == 0 ? Double.NaN
                 : TahoeDuration.trailingLoudnessRatio(loudnessMap, loudnessCount,
                         followVocals != null && !followVocals.isEmpty(), incoming.start(), incoming.end());
+        if (styleId == 17) {
+            // 26B131 0x2b5eac7a8: Style 17 = 75.0 * trailingLoudnessRatio + 0.001 * endpointDiff (no leadingVocals)
+            return combineScore(75.0, false, ratio, outgoing.end() - incoming.end());
+        }
+        if (styleId == 19) {
+            // 26B131 0x2b5eac690: Style 19 = 17.0 * (leadingVocals ? 0.75 : 1.0) + 0.001 * endpointDiff (no loudness)
+            return combineScore(17.0, leadingVocals, Double.NaN, outgoing.end() - incoming.end());
+        }
         double base = styleId == 9 ? 50.0 : styleId == 8 || styleId == 12 ? 20.0 : 100.0;
         return combineScore(base, leadingVocals, ratio, outgoing.end() - incoming.end());
     }
@@ -493,30 +495,6 @@ final class TahoePlanner27 {
         double product = base * (leadingVocals ? 0.75 : 1.0)
                 * (Double.isFinite(loudnessRatio) ? loudnessRatio : 1.0);
         return product > 0.0 ? product + 0.001 * endpointDifference : product;
-    }
-
-    private static double computeVocalPenalty(
-            TahoeDuration.Candidate outgoing,
-            TahoeDuration.Candidate incoming,
-            List<TahoeClassificationOverlap.VocalRegion> leadVocals,
-            List<TahoeClassificationOverlap.VocalRegion> followVocals) {
-        double outOverlap = vocalOverlapFraction(outgoing.start(), outgoing.end(), leadVocals);
-        double inOverlap = vocalOverlapFraction(incoming.start(), incoming.end(), followVocals);
-        double clash = outOverlap * inOverlap;
-        return Math.max(0.15, 1.0 - clash * 0.85 - inOverlap * 0.25);
-    }
-
-    private static double vocalOverlapFraction(
-            double start, double end, List<TahoeClassificationOverlap.VocalRegion> vocals) {
-        if (vocals == null || vocals.isEmpty() || end <= start) return 0.0;
-        double span = end - start;
-        double covered = 0.0;
-        for (var v : vocals) {
-            double lo = Math.max(start, v.start());
-            double hi = Math.min(end, v.end());
-            if (hi > lo) covered += (hi - lo);
-        }
-        return Math.min(1.0, covered / span);
     }
 
     /** DJB2 hash (26B131 {@code DJB2HashCalculator}, {@code 0x2b5ef71fc}). */
