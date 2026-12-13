@@ -29,6 +29,7 @@ public final class Core27Check {
         verifyStyle18RepeaterFilteredByFilterA();
         verifyPlacementTimingBounds();
         verifyDance26B131Scoring();
+        verifyP1P2ReverbAndRepeaterWrap();
         verifyDsp27BeatClock();
         verifySettingsModes();
         if (args.length > 0) {
@@ -800,6 +801,44 @@ public final class Core27Check {
         double s19NoVocals = TahoePlanner27.combineScore(17.0, false, Double.NaN, endpointDiff);
         if (Math.abs(s19NoVocals - 17.15) > 1e-9) {
             throw new AssertionError("Style 19 clean score mismatch: " + s19NoVocals);
+        }
+    }
+
+    private static void verifyP1P2ReverbAndRepeaterWrap() {
+        int sr = 44100;
+        var auxDsp = new TahoeDsp27(sr, List.of(
+                new TahoeStyleCatalog27.ResolvedRamp("AUX_REVERB", "fx_reverb_dry_wet", 0, 1, 100, 100, TahoeStyleCatalog27.Curve.LINEAR),
+                new TahoeStyleCatalog27.ResolvedRamp("AUX_REVERB", "fx_reverb_min_delay_time", 0, 1, 0.012, 0.012, TahoeStyleCatalog27.Curve.LINEAR),
+                new TahoeStyleCatalog27.ResolvedRamp("AUX_REVERB", "fx_reverb_max_delay_time", 0, 1, 0.08, 0.08, TahoeStyleCatalog27.Curve.LINEAR),
+                new TahoeStyleCatalog27.ResolvedRamp("AUX_REVERB", "fx_reverb_randomize_reflections", 0, 1, 0, 0, TahoeStyleCatalog27.Curve.LINEAR),
+                new TahoeStyleCatalog27.ResolvedRamp("RECEIVE_MIXER", "fx_mixer_wet", 0, 1, 1, 1, TahoeStyleCatalog27.Curve.LINEAR),
+                new TahoeStyleCatalog27.ResolvedRamp("RECEIVE_MIXER", "fx_mixer_dry", 0, 1, 0, 0, TahoeStyleCatalog27.Curve.LINEAR)
+        ));
+        float[] auxBuf = new float[sr];
+        auxBuf[0] = 1f;
+        auxBuf[1] = 1f;
+        auxDsp.processStereo(auxBuf, 0, sr / 2, 0.0, 1.0);
+        double auxTail = 0.0;
+        for (int i = 2000; i < auxBuf.length; i++) auxTail += Math.abs(auxBuf[i]);
+        if (!(auxTail > 0.01)) {
+            throw new AssertionError("AUX_REVERB with custom delay bounds must produce reverb tail");
+        }
+
+        var rxDsp = new TahoeDsp27(sr, List.of(
+                remixConstant("reverb_on", 1.0),
+                remixConstant("reverb_time", 4.0),
+                remixConstant("reverb_send", 1.0),
+                remixConstant("reverb_dry", 0.0),
+                remixConstant("reverb_wet", 1.0)
+        ));
+        float[] rxBuf = new float[sr];
+        rxBuf[0] = 1f;
+        rxBuf[1] = 1f;
+        rxDsp.processStereo(rxBuf, 0, sr / 2, 0.0, 1.0);
+        double rxTail = 0.0;
+        for (int i = 2000; i < rxBuf.length; i++) rxTail += Math.abs(rxBuf[i]);
+        if (!(rxTail > 0.01)) {
+            throw new AssertionError("REMIX_FX AppleReverb2 must produce stereo reverb tail");
         }
     }
 

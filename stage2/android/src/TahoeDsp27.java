@@ -103,7 +103,7 @@ final class TahoeDsp27 {
     private float rxDelayLpL = 0f;
     private float rxDelayLpR = 0f;
 
-    private final SimpleFdnReverb rxReverb;
+    private final AppleReverb2 rxReverb;
 
     TahoeDsp27(int sampleRate, List<TahoeStyleCatalog27.ResolvedRamp> ramps) {
         this.sampleRate = Math.max(8000, sampleRate);
@@ -150,7 +150,7 @@ final class TahoeDsp27 {
             int tapeDelayCapacity = (int) Math.ceil(this.sampleRate * 240.0 / MIN_REMIX_BPM) + 1;
             this.rxDelayBufL = hasParam("remixfx_delay_on") ? new float[tapeDelayCapacity] : null;
             this.rxDelayBufR = rxDelayBufL != null ? new float[tapeDelayCapacity] : null;
-            this.rxReverb = new SimpleFdnReverb(this.sampleRate);
+            this.rxReverb = new AppleReverb2(this.sampleRate);
         } else {
             this.repBufL = null;
             this.repBufR = null;
@@ -356,6 +356,10 @@ final class TahoeDsp27 {
             if (auxDelayTimeSmoothed < 0f) auxDelayTimeSmoothed = auxDelayTargetSec;
         }
         if (hasAuxReverb && auxReverb != null) {
+            float minDelay = (float) clamp(eval("fx_reverb_min_delay_time", songSec, 0.008), 0.0001, 1.0);
+            float maxDelay = (float) clamp(eval("fx_reverb_max_delay_time", songSec, 0.05), minDelay + 0.001, 1.0);
+            boolean randomize = eval("fx_reverb_randomize_reflections", songSec, 1.0) >= 0.5;
+            auxReverb.configureDelayLines(minDelay, maxDelay, randomize);
             double hfDecay = clamp(eval("fx_reverb_high_frequency_decay_time", songSec, 0.5), 0.1, 20.0);
             double lfDecay = clamp(eval("fx_reverb_low_frequency_decay_time", songSec, 1.0), 0.1, 20.0);
             float auxRevWetPct = (float) clamp(eval("fx_reverb_dry_wet", songSec, 0.0), 0.0, 100.0);
@@ -367,7 +371,7 @@ final class TahoeDsp27 {
         double flangerInc = TWO_PI / (lfoPeriodBeats(rxFlangeRate) * beatFrames);
         int rxDelaySamples = (int) Math.round(tapeDelayBeats(rxDelayRate) * beatFrames);
         if (rxRevOn && rxReverb != null) {
-            rxReverb.setDecay(rxRevTime);
+            rxReverb.setParams(rxRevTime, rxRevTime * 0.7f, 100.0f, 0.0f);
         }
 
         boolean hasRepeater = !repeaterControls.isEmpty();
@@ -412,9 +416,8 @@ final class TahoeDsp27 {
                         int remain = repLoopLen - repLoopPos;
                         if (remain < xfadeSamples) {
                             float w = (float) (0.5 - 0.5 * Math.cos(Math.PI * remain / xfadeSamples));
-                            int startIdx = xfadeSamples - remain;
-                            rl = rl * w + repBufL[startIdx] * (1.0f - w);
-                            rr = rr * w + repBufR[startIdx] * (1.0f - w);
+                            rl = rl * w + repBufL[0] * (1.0f - w);
+                            rr = rr * w + repBufR[0] * (1.0f - w);
                         }
                         repLoopPos++;
                         if (repLoopPos >= repLoopLen) repLoopPos = 0;
@@ -723,76 +726,9 @@ final class TahoeDsp27 {
         }
     }
 
-    /** Compact 4-line Hadamard FDN stereo reverb with damping for 27 styles. */
-    private static final class SimpleFdnReverb {
-        private static final int[] BASE_DELAYS_44K = {1499, 1931, 2417, 2971};
-        private final float[][] lines = new float[4][];
-        private final int[] idx = new int[4];
-        private final float[] damp = new float[4];
-        private final int sampleRate;
-        private float feedback = 0.80f;
-        float outL = 0f;
-        float outR = 0f;
-
-        SimpleFdnReverb(int sr) {
-            this.sampleRate = sr;
-            double scale = sr / 44100.0;
-            for (int c = 0; c < 4; c++) {
-                int len = Math.max(64, (int) Math.round(BASE_DELAYS_44K[c] * scale));
-                lines[c] = new float[len];
-            }
-        }
-
-        void reset() {
-            for (int c = 0; c < 4; c++) {
-                Arrays.fill(lines[c], 0f);
-                idx[c] = 0;
-                damp[c] = 0f;
-            }
-            outL = outR = 0f;
-        }
-
-        void setDecay(float rt60Seconds) {
-            float avgSec = 2200.0f / 44100.0f;
-            float rt = Math.max(0.2f, Math.min(20.0f, rt60Seconds));
-            feedback = (float) Math.min(0.96, Math.pow(10.0, -3.0 * avgSec / rt));
-        }
-
-        void processSample(float inL, float inR) {
-            float d0 = lines[0][idx[0]];
-            float d1 = lines[1][idx[1]];
-            float d2 = lines[2][idx[2]];
-            float d3 = lines[3][idx[3]];
-
-            // 1-pole HF damping
-            damp[0] = d0 * 0.72f + damp[0] * 0.28f;
-            damp[1] = d1 * 0.72f + damp[1] * 0.28f;
-            damp[2] = d2 * 0.72f + damp[2] * 0.28f;
-            damp[3] = d3 * 0.72f + damp[3] * 0.28f;
-
-            // Orthogonal 4x4 Hadamard matrix * 0.5
-            float h0 = 0.5f * (damp[0] + damp[1] + damp[2] + damp[3]);
-            float h1 = 0.5f * (damp[0] - damp[1] + damp[2] - damp[3]);
-            float h2 = 0.5f * (damp[0] + damp[1] - damp[2] - damp[3]);
-            float h3 = 0.5f * (damp[0] - damp[1] - damp[2] + damp[3]);
-
-            lines[0][idx[0]] = clampAudio(inL * 0.5f + h0 * feedback);
-            lines[1][idx[1]] = clampAudio(inR * 0.5f + h1 * feedback);
-            lines[2][idx[2]] = clampAudio(inL * 0.5f + h2 * feedback);
-            lines[3][idx[3]] = clampAudio(inR * 0.5f + h3 * feedback);
-
-            for (int c = 0; c < 4; c++) {
-                idx[c]++;
-                if (idx[c] >= lines[c].length) idx[c] = 0;
-            }
-
-            outL = (damp[0] + damp[2]) * 0.5f;
-            outR = (damp[1] + damp[3]) * 0.5f;
-        }
-    }
-
     /** 16-line Hadamard FDN stereo reverb (1:1 port of reverb_stereo.c / AUReverb2). */
     private static final class AppleReverb2 {
+        private final int sr;
         private final float[][] samples = new float[16][];
         private final int[] mask = new int[16];
         private final int[] readFrame = new int[16];
@@ -812,34 +748,48 @@ final class TahoeDsp27 {
         private float previousRight = 0.0f;
         private float lastLowDecay = Float.NaN;
         private float lastHighDecay = Float.NaN;
+        private float lastMinDelay = Float.NaN;
+        private float lastMaxDelay = Float.NaN;
+        private boolean lastRandomize = true;
         float outL = 0f;
         float outR = 0f;
 
         AppleReverb2(int sr) {
+            this.sr = sr;
+            configureDelayLines(0.008f, 0.05f, true);
+        }
+
+        void configureDelayLines(float minimum, float maximum, boolean randomize) {
+            if (minimum == lastMinDelay && maximum == lastMaxDelay && randomize == lastRandomize) return;
+            lastMinDelay = minimum;
+            lastMaxDelay = maximum;
+            lastRandomize = randomize;
+            lastLowDecay = Float.NaN;
+            lastHighDecay = Float.NaN;
             int[] draws = new int[14];
-            int[] state = new int[31];
-            state[0] = 1;
-            for (int i = 1; i < 31; i++) {
-                int prev = state[i - 1];
-                if (prev == 0) prev = 123459876;
-                int val = (int) ((long) prev * 16807L % 2147483647L);
-                if (val < 0) val += 2147483647;
-                state[i] = val;
+            if (randomize) {
+                int[] state = new int[31];
+                state[0] = 1;
+                for (int i = 1; i < 31; i++) {
+                    int prev = state[i - 1];
+                    if (prev == 0) prev = 123459876;
+                    int val = (int) ((long) prev * 16807L % 2147483647L);
+                    if (val < 0) val += 2147483647;
+                    state[i] = val;
+                }
+                for (int i = 0; i < 310 + 14; i++) {
+                    int front = (i + 3) % 31;
+                    state[front] += state[i % 31];
+                    if (i >= 310) draws[i - 310] = state[front] >>> 1;
+                }
             }
-            for (int i = 0; i < 310 + 14; i++) {
-                int front = (i + 3) % 31;
-                state[front] += state[i % 31];
-                if (i >= 310) draws[i - 310] = state[front] >>> 1;
-            }
-            float minimum = 0.008f;
-            float maximum = 0.05f;
             double spacing = Math.pow(maximum / minimum, 1.0 / 15.0);
             lengths[0] = nextPrime((int) (sr * (double) minimum + 0.5));
             lengths[15] = nextPrime((int) (sr * (double) maximum + 0.5));
             double seconds = minimum;
             for (int i = 1; i < 15; i++) {
                 seconds *= spacing;
-                double jitter = ((double) draws[i - 1] / 2147483647.0 - 0.5) * 0.8;
+                double jitter = randomize ? ((double) draws[i - 1] / 2147483647.0 - 0.5) * 0.8 : 0.0;
                 float adjusted = (float) (seconds * Math.pow(spacing, jitter));
                 lengths[i] = nextPrime((int) (sr * (double) adjusted + 0.5));
             }
