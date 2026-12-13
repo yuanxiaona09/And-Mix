@@ -388,15 +388,7 @@ final class TahoeDsp27 {
                     gaterPhase = flangerPhase = 0.0;
                 }
                 lfoSyncPositive = positive;
-                if (rxFaOn) {
-                    l = rxFilterA.processL(l);
-                    r = rxFilterA.processR(r);
-                }
-                if (rxFbOn) {
-                    l = rxFilterB.processL(l);
-                    r = rxFilterB.processR(r);
-                }
-                // Repeater capture + loop playback
+                // Repeater capture + loop playback (26B131 CLiveRemixer Queue 0 Pre-FX, before Filter A/B)
                 if (hasRepeater) {
                     updateRepeater(frameSongSec, beatFrames);
                     float targetDry = repActive ? rxRepDry : 1.0f;
@@ -429,6 +421,14 @@ final class TahoeDsp27 {
                         l = l * repDrySmoothed + rl * repWetSmoothed;
                         r = r * repDrySmoothed + rr * repWetSmoothed;
                     }
+                }
+                if (rxFaOn) {
+                    l = rxFilterA.processL(l);
+                    r = rxFilterA.processR(r);
+                }
+                if (rxFbOn) {
+                    l = rxFilterB.processL(l);
+                    r = rxFilterB.processR(r);
                 }
                 // Gater
                 if (rxGateOn) {

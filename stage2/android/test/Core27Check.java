@@ -26,6 +26,7 @@ public final class Core27Check {
         verifyAuxReverb16Line();
         verifyDsp27ResetAndRepeater();
         verifyRepeaterMix();
+        verifyStyle18RepeaterFilteredByFilterA();
         verifyDsp27BeatClock();
         verifySettingsModes();
         if (args.length > 0) {
@@ -727,6 +728,44 @@ public final class Core27Check {
                 || Math.abs(shortened[wrap] - 0.25f) > 1e-4f
                 || Math.abs(shortened[wrap + 1] + 0.125f) > 1e-4f) {
             throw new AssertionError("Shortened repeater must wrap within the captured phrase's first beat");
+        }
+    }
+
+    private static void verifyStyle18RepeaterFilteredByFilterA() {
+        int sampleRate = 44100;
+        double startSec = 157.34;
+        double endSec = 166.33;
+        var style18 = TahoeStyleCatalog27.byId(18);
+        var ramps = TahoeStyleCatalog27.resolveLaneRamps(style18, true, startSec, endSec, 107.0, 60.0 / 107.0);
+        var dsp = new TahoeDsp27(sampleRate, ramps);
+
+        int totalFrames = (int) Math.round((endSec - startSec) * sampleRate);
+        float[] pcm = new float[totalFrames * 2];
+        double w = 2.0 * Math.PI * 6000.0 / sampleRate;
+        for (int i = 0; i < totalFrames; i++) {
+            float s = (float) Math.sin(w * i);
+            pcm[i * 2] = s;
+            pcm[i * 2 + 1] = s;
+        }
+        dsp.processStereo(pcm, 0, totalFrames, startSec, 1.0);
+
+        // At relative ~0.65 (post-capture, Filter A LP ~6kHz+), looped 6kHz tone is audible;
+        // at relative ~0.95 (Filter A LP < 200Hz), looped 6kHz tone must be heavily attenuated (>20 dB).
+        int earlyStart = (int) (totalFrames * 0.65);
+        int lateStart = (int) (totalFrames * 0.95);
+        int win = 2048;
+        double earlyRms = 0.0, lateRms = 0.0;
+        for (int i = 0; i < win; i++) {
+            double el = pcm[(earlyStart + i) * 2];
+            double ll = pcm[(lateStart + i) * 2];
+            earlyRms += el * el;
+            lateRms += ll * ll;
+        }
+        earlyRms = Math.sqrt(earlyRms / win);
+        lateRms = Math.sqrt(lateRms / win);
+        if (!(earlyRms > 0.1 && lateRms < earlyRms * 0.1)) {
+            throw new AssertionError("Style 18 Filter A must sweep Repeater loop output: earlyRms="
+                    + earlyRms + " lateRms=" + lateRms);
         }
     }
 

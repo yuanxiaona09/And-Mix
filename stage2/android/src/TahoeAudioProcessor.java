@@ -1135,6 +1135,32 @@ public final class TahoeAudioProcessor implements InvocationHandler {
         int resampledFrames = produced;
         boolean pitched = false;
         double renderedStartRate = 1.0;
+        Dsp27Arm arm27 = dsp27Arm;
+        if (arm27 != null && canProcessDsp27() && Double.isFinite(song) && produced > 0) {
+            if (song >= arm27.startSec() - 0.15 && song <= arm27.endSec() + 5.0) {
+                if (!firstHitLogged && song >= arm27.startSec()) {
+                    firstHitLogged = true;
+                    emit("tahoe-dsp27-first-hit lane=" + lane + " serial=" + serial
+                            + " rawPtsUs=" + lastPtsUs + " offsetUs=" + rendererOffsetUs
+                            + " songS=" + fmt(song)
+                            + " window=" + fmt(arm27.startSec()) + "-" + fmt(arm27.endSec()));
+                }
+                TahoeDsp27 dsp27 = arm27.dsp();
+                dsp27.processStereo(pcm, 0, produced, song, 1.0);
+                dsp27ActiveFrames += produced;
+                transitionFrames.observe(dsp27ActiveFrames);
+                double lp = dsp27.lastLpHz();
+                double hp = dsp27.lastHpHz();
+                if (lp > 0.0 || hp > 0.0) {
+                    long nowMs = System.currentTimeMillis();
+                    if (dsp27LastLiveLogMs == 0L || nowMs < dsp27LastLiveLogMs || nowMs - dsp27LastLiveLogMs >= 1000L) {
+                        dsp27LastLiveLogMs = nowMs;
+                        emit("tahoe-dsp27-live lane=" + lane + " serial=" + serial
+                                + " songS=" + fmt(song) + " lp=" + fmt(lp) + " hp=" + fmt(hp));
+                    }
+                }
+            }
+        }
         if (sampleBytes >= 2 && produced > 0) {
             ByteBuffer previous = PITCHED_OUTPUT.get();
             boolean already = previous == input;
@@ -1265,7 +1291,6 @@ public final class TahoeAudioProcessor implements InvocationHandler {
         }
         // Fast zero-reencode path during steady-state non-transition playback:
         // copy raw input bytes directly instead of re-quantizing float[] -> PCM.
-        Dsp27Arm arm27 = dsp27Arm;
         if (out == pcm && produced == frames && dsp == null && arm27 == null && smart == null && !pitched) {
             sourceFramesOutRate += resampledFrames;
             framesIn += frames;
@@ -1298,31 +1323,7 @@ public final class TahoeAudioProcessor implements InvocationHandler {
                     + " framesIn=" + framesIn + " framesOut=" + framesOut
                     + " pitch=" + (pitch != null));
         }
-        if (arm27 != null && canProcessDsp27() && Double.isFinite(song)) {
-            if (song >= arm27.startSec() - 0.05 && song <= arm27.endSec() + 5.0) {
-                if (!firstHitLogged && song >= arm27.startSec()) {
-                    firstHitLogged = true;
-                    emit("tahoe-dsp27-first-hit lane=" + lane + " serial=" + serial
-                            + " rawPtsUs=" + lastPtsUs + " offsetUs=" + rendererOffsetUs
-                            + " songS=" + fmt(song)
-                            + " window=" + fmt(arm27.startSec()) + "-" + fmt(arm27.endSec()));
-                }
-                TahoeDsp27 dsp27 = arm27.dsp();
-                dsp27.processStereo(out, 0, produced, song, pitched ? renderedStartRate : 1.0);
-                dsp27ActiveFrames += produced;
-                transitionFrames.observe(dsp27ActiveFrames);
-                double lp = dsp27.lastLpHz();
-                double hp = dsp27.lastHpHz();
-                if (lp > 0.0 || hp > 0.0) {
-                    long nowMs = System.currentTimeMillis();
-                    if (dsp27LastLiveLogMs == 0L || nowMs < dsp27LastLiveLogMs || nowMs - dsp27LastLiveLogMs >= 1000L) {
-                        dsp27LastLiveLogMs = nowMs;
-                        emit("tahoe-dsp27-live lane=" + lane + " serial=" + serial
-                                + " songS=" + fmt(song) + " lp=" + fmt(lp) + " hp=" + fmt(hp));
-                    }
-                }
-            }
-        } else if (dsp != null && !graphBypass.bypassed()) {
+        if (arm27 == null && dsp != null && !graphBypass.bypassed()) {
             if (Double.isFinite(song)) {
                 long songFrame = TahoeDspClock.frame(song, outRate);
                 dsp.setTimelinePosition(songFrame, playbackRate);
