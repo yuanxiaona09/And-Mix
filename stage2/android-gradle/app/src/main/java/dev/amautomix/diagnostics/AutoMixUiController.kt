@@ -337,6 +337,7 @@ class AutoMixUiController(private val appContext: Context) {
 
     private var lastVolBroadcastMs = -35L
     private var volumeDragActive = false
+    private var volumeAckHoldUntilMs = 0L
     private var pendingVolumePercent: Int? = null
     private val sendPendingVolume = Runnable { flushVolumePreview() }
 
@@ -348,6 +349,7 @@ class AutoMixUiController(private val appContext: Context) {
         if (finalCommit) {
             uiHandler.removeCallbacks(sendPendingVolume)
             pendingVolumePercent = null
+            volumeAckHoldUntilMs = SystemClock.uptimeMillis() + 450L
             sendVolume(clamped, true)
             return
         }
@@ -474,7 +476,9 @@ class AutoMixUiController(private val appContext: Context) {
                     coreVolMode = it
                 }
                 val pct = intent.getIntExtra(ModuleSettings.EXTRA_VOL_PERCENT, -1)
-                if (pct in 0..100 && !volumeDragActive) {
+                if (pct in 0..100 && !volumeDragActive
+                    && (SystemClock.uptimeMillis() >= volumeAckHoldUntilMs || pct == coreVolPercent)
+                ) {
                     coreVolPercent = pct
                 }
                 coreHwVolActive = intent.getBooleanExtra(ModuleSettings.EXTRA_HW_VOL_ACTIVE, false)

@@ -87,6 +87,7 @@ import com.itos.coui.button.Button as CouiButton
 import com.itos.coui.button.CouiButtonStyle
 import com.itos.coui.dialog.CouiDialogDefaults
 import com.itos.coui.dialog.LoadingDialog
+import kotlin.math.roundToInt
 import com.itos.coui.slider.CouiSliderDefaults
 import com.itos.coui.slider.Slider as CouiSlider
 import com.itos.coui.effect.LocalCouiContourGlowEnabled
@@ -910,6 +911,11 @@ private fun SettingsSections(
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 12.dp),
         ) {
+            var sliderDragging by remember { mutableStateOf(false) }
+            var sliderValue by remember { mutableStateOf(controller.coreVolPercent.toFloat()) }
+            if (!sliderDragging && sliderValue != controller.coreVolPercent.toFloat()) {
+                sliderValue = controller.coreVolPercent.toFloat()
+            }
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -921,7 +927,7 @@ private fun SettingsSections(
                     color = if (volEnabled && !isFixed0dB) colors.title else colors.disabled,
                 )
                 Text(
-                    text = if (isFixed0dB) "0 dB" else "${controller.coreVolPercent}%",
+                    text = if (isFixed0dB) "0 dB" else "${if (sliderDragging) sliderValue.roundToInt() else controller.coreVolPercent}%",
                     kind = CouiTextKind.ItemSummary,
                     color = if (isFixed0dB) CouiTheme.colorScheme.accent else colors.title,
                 )
@@ -929,10 +935,12 @@ private fun SettingsSections(
             Spacer(Modifier.height(6.dp))
             CouiSlider(
                 modifier = Modifier.fillMaxWidth(),
-                value = if (isFixed0dB) 100f else controller.coreVolPercent.toFloat(),
+                value = if (isFixed0dB) 100f else if (sliderDragging) sliderValue else controller.coreVolPercent.toFloat(),
                 onValueChange = { v ->
                     if (volEnabled && !isFixed0dB) {
-                        controller.updateExclusiveVolPercent(v.toInt(), false)
+                        sliderDragging = true
+                        sliderValue = v
+                        controller.updateExclusiveVolPercent(v.roundToInt(), false)
                     }
                 },
                 colors = CouiSliderDefaults.colors(
@@ -945,7 +953,8 @@ private fun SettingsSections(
                 enabled = volEnabled && !isFixed0dB,
                 onValueChangeFinished = {
                     if (volEnabled && !isFixed0dB) {
-                        controller.updateExclusiveVolPercent(controller.coreVolPercent, true)
+                        sliderDragging = false
+                        controller.updateExclusiveVolPercent(sliderValue.roundToInt(), true)
                     }
                 },
             )
