@@ -27,6 +27,7 @@ public final class Core27Check {
         verifyDsp27ResetAndRepeater();
         verifyRepeaterMix();
         verifyStyle18RepeaterFilteredByFilterA();
+        verifyPlacementTimingBounds();
         verifyDsp27BeatClock();
         verifySettingsModes();
         if (args.length > 0) {
@@ -766,6 +767,22 @@ public final class Core27Check {
         if (!(earlyRms > 0.1 && lateRms < earlyRms * 0.1)) {
             throw new AssertionError("Style 18 Filter A must sweep Repeater loop output: earlyRms="
                     + earlyRms + " lateRms=" + lateRms);
+        }
+    }
+
+    private static void verifyPlacementTimingBounds() {
+        var out = new TahoeDuration.Candidate(0, 209.07, 0, 16, 230.39, 16);
+        var tooLateIn = new TahoeDuration.Candidate(0, 38.31, 0, 16, 64.79, 16);
+        var validIn = new TahoeDuration.Candidate(0, 25.07, 0, 16, 51.55, 16);
+        if (TahoePlanner27.fitsPlacement(out, tooLateIn, 10.5, 239.0, 200.2)) {
+            throw new AssertionError("Incoming region ending at 64.79s must be rejected (max 60.0s)");
+        }
+        if (!TahoePlanner27.fitsPlacement(out, validIn, 10.5, 239.0, 200.2)) {
+            throw new AssertionError("Incoming region 25.07..51.55 must be accepted");
+        }
+        var tooEarlyOut = new TahoeDuration.Candidate(0, 100.0, 0, 16, 120.0, 16);
+        if (TahoePlanner27.fitsPlacement(tooEarlyOut, validIn, 10.5, 239.0, 200.2)) {
+            throw new AssertionError("Outgoing region violating minimumOutgoingStart/End must be rejected");
         }
     }
 

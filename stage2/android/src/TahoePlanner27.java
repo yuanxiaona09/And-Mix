@@ -562,8 +562,13 @@ final class TahoePlanner27 {
 
     static boolean fitsPlacement(TahoeDuration.Candidate outgoing, TahoeDuration.Candidate incoming,
                                  double minOutgoingStart, double leadDuration, double followDuration) {
-        return outgoing.start() >= minOutgoingStart && outgoing.end() <= leadDuration
-                && incoming.start() >= 0.0 && incoming.end() <= followDuration;
+        var outBounds = TahoeSongTimingBounds.fromPlanningDuration(leadDuration);
+        var inBounds = TahoeSongTimingBounds.fromPlanningDuration(followDuration);
+        return outgoing.start() >= Math.max(minOutgoingStart, outBounds.minimumOutgoingStart())
+                && outgoing.end() >= outBounds.minimumOutgoingEnd()
+                && outgoing.end() <= leadDuration
+                && incoming.start() >= 0.0
+                && incoming.end() <= Math.min(followDuration, inBounds.maximumIncomingEnd());
     }
 
     /** 0x2B5EC765C, 0x2B5EC892C: rank by score and draw from truncated millipoints. */
