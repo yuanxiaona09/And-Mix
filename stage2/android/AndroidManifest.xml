@@ -1,7 +1,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     package="dev.amautomix.experimental"
-    android:versionCode="498"
-    android:versionName="0.6.0-beta14">
+    android:versionCode="500"
+    android:versionName="0.6.0-beta16">
     <uses-permission android:name="android.permission.WRITE_SECURE_SETTINGS" />
     <uses-sdk android:minSdkVersion="30" android:targetSdkVersion="36" />
     <application android:label="And-Mix" android:hasCode="true"
@@ -10,7 +10,7 @@
         android:allowBackup="false" android:extractNativeLibs="false"
         android:description="@string/module_description">
         <activity android:name="dev.amautomix.diagnostics.SettingsActivity" android:exported="true"
-            android:label="And-Mix" />
+            android:excludeFromRecents="true" android:label="And-Mix" />
         <provider android:name="dev.amautomix.diagnostics.SettingsProvider"
             android:authorities="dev.amautomix.experimental.settings"
             android:exported="true"

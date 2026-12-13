@@ -14,6 +14,7 @@ import android.os.Build
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.provider.MediaStore
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -216,6 +217,12 @@ class AutoMixUiController(private val appContext: Context) {
     fun stop() {
         if (!started) return
         started = false
+        uiHandler.removeCallbacks(sendPendingVolume)
+        if (volumeDragActive) {
+            volumeDragActive = false
+            pendingVolumePercent = null
+            sendVolume(coreVolPercent, true)
+        }
         uiHandler.removeCallbacks(probeTimeoutTask)
         statusReceiver?.let { runCatching { appContext.unregisterReceiver(it) } }
         statusReceiver = null
@@ -328,22 +335,42 @@ class AutoMixUiController(private val appContext: Context) {
         commitSnapshot(next)
     }
 
-    private var lastVolBroadcastMs: Long = 0L
-    private var lastLocalVolUpdateMs: Long = 0L
+    private var lastVolBroadcastMs = -35L
+    private var volumeDragActive = false
+    private var pendingVolumePercent: Int? = null
+    private val sendPendingVolume = Runnable { flushVolumePreview() }
 
     fun updateExclusiveVolPercent(percent: Int, finalCommit: Boolean = false) {
         val clamped = DacVolumeStore.clampPercent(percent)
-        val now = System.currentTimeMillis()
-        val changed = (coreVolPercent != clamped)
+        val changed = coreVolPercent != clamped
         coreVolPercent = clamped
-        lastLocalVolUpdateMs = now
-        if (!finalCommit && !changed) return
-        if (!finalCommit && (now - lastVolBroadcastMs) < 35L) return
-        lastVolBroadcastMs = now
+        volumeDragActive = !finalCommit
+        if (finalCommit) {
+            uiHandler.removeCallbacks(sendPendingVolume)
+            pendingVolumePercent = null
+            sendVolume(clamped, true)
+            return
+        }
+        if (!changed) return
+        pendingVolumePercent = clamped
+        val remainingMs = 35L - (SystemClock.uptimeMillis() - lastVolBroadcastMs)
+        uiHandler.removeCallbacks(sendPendingVolume)
+        if (remainingMs <= 0) flushVolumePreview()
+        else uiHandler.postDelayed(sendPendingVolume, remainingMs)
+    }
+
+    private fun flushVolumePreview() {
+        val percent = pendingVolumePercent ?: return
+        pendingVolumePercent = null
+        sendVolume(percent, false)
+    }
+
+    private fun sendVolume(percent: Int, finalCommit: Boolean) {
+        lastVolBroadcastMs = SystemClock.uptimeMillis()
         runCatching {
             val intent = Intent(ModuleSettings.ACTION_SET_DAC_VOLUME)
                 .setPackage("com.apple.android.music")
-                .putExtra(ModuleSettings.EXTRA_VOL_PERCENT, clamped)
+                .putExtra(ModuleSettings.EXTRA_VOL_PERCENT, percent)
                 .putExtra("reply", finalCommit)
             appContext.sendBroadcast(intent)
         }
@@ -447,7 +474,7 @@ class AutoMixUiController(private val appContext: Context) {
                     coreVolMode = it
                 }
                 val pct = intent.getIntExtra(ModuleSettings.EXTRA_VOL_PERCENT, -1)
-                if (pct in 0..100 && (System.currentTimeMillis() - lastLocalVolUpdateMs) > 400L) {
+                if (pct in 0..100 && !volumeDragActive) {
                     coreVolPercent = pct
                 }
                 coreHwVolActive = intent.getBooleanExtra(ModuleSettings.EXTRA_HW_VOL_ACTIVE, false)

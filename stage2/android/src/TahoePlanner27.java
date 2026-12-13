@@ -437,8 +437,8 @@ final class TahoePlanner27 {
             double vocalPenalty = computeVocalPenalty(outgoing, incoming, leadVocals, followVocals);
             double lateBias = Math.max(0.0, outgoing.end() - scaledIncoming.end()) / 60.0;
             double keyBonus = tonalityTag >= 0 ? 1.15 : 0.85;
-            return styleId == 17 ? (18.5 + lateBias * 2.0) * vocalPenalty * keyBonus
-                    : (16.5 + lateBias * 2.0) * vocalPenalty;
+                return styleId == 17 ? (75.0 + lateBias * 2.0) * vocalPenalty * keyBonus
+                        : (17.0 + lateBias * 2.0) * vocalPenalty;
         }
         // 26B131 smart_40m.log L3777-L3785: Style 9 (BM - Filter expansion) requires
         // compatible tonalities; incompatible or unavailable tonality scores 0.0.

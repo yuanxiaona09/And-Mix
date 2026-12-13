@@ -132,6 +132,8 @@ final class TahoeDsp27 {
     void reset() {
         hp1.reset();
         lp1.reset();
+        lastHpHz = 0.0;
+        lastLpHz = 0.0;
         rxFilterA.reset();
         rxFilterB.reset();
         if (auxDelayL != null) {
@@ -149,10 +151,13 @@ final class TahoeDsp27 {
             repWrite = 0;
             repActive = false;
             repLastRate = -1;
+            repLoopStart = 0;
+            repLoopLen = 1;
             repLoopPos = 0;
         }
         gaterPhase = 0.0;
         gaterEnv = 1.0f;
+        noiseSeed = 0x13579BDF;
         noiseLpL = 0f;
         noiseLpR = 0f;
         if (flangerBufL != null) {
@@ -371,10 +376,6 @@ final class TahoeDsp27 {
                 }
                 // Repeater capture + loop playback
                 if (repBufL != null) {
-                    repBufL[repWrite] = l;
-                    repBufR[repWrite] = r;
-                    repWrite++;
-                    if (repWrite >= repBufL.length) repWrite = 0;
                     if (repActive) {
                         int readIdx = (repLoopStart + repLoopPos) % repBufL.length;
                         float rl = repBufL[readIdx];
@@ -391,6 +392,12 @@ final class TahoeDsp27 {
                         if (repLoopPos >= repLoopLen) repLoopPos = 0;
                         l = l * (1.0f - rxRepMix) + rl * rxRepMix;
                         r = r * (1.0f - rxRepMix) + rr * rxRepMix;
+                    } else {
+                        // Keep the captured history intact while the loop plays.
+                        repBufL[repWrite] = l;
+                        repBufR[repWrite] = r;
+                        repWrite++;
+                        if (repWrite >= repBufL.length) repWrite = 0;
                     }
                 }
                 // Gater

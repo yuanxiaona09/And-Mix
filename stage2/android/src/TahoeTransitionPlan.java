@@ -31,7 +31,20 @@ record TahoeTransitionPlan(
         TahoeSmartClockPlan.PlaybackEndState outgoingEndState,
         TahoeSmartClockPlan.PlaybackEndState incomingEndState,
         double pivot,
-        double offset) {
+        double offset,
+        DspRecipe27 dspRecipe27) {
+
+    record DspRecipe27(List<TahoeStyleCatalog27.ResolvedRamp> outgoingRamps,
+                       List<TahoeStyleCatalog27.ResolvedRamp> incomingRamps) {
+        DspRecipe27 {
+            outgoingRamps = List.copyOf(outgoingRamps);
+            incomingRamps = List.copyOf(incomingRamps);
+        }
+
+        List<TahoeStyleCatalog27.ResolvedRamp> ramps(int lane) {
+            return lane == 0 ? outgoingRamps : incomingRamps;
+        }
+    }
 
     /** Song-time windows for both lanes. */
     record Regions(double outgoingStart, double outgoingEnd,
@@ -65,9 +78,30 @@ record TahoeTransitionPlan(
         automations = automations == null ? List.of() : List.copyOf(automations);
     }
 
+    TahoeTransitionPlan(TahoePolicySelector.Algorithm algorithm, int style, int lead, int follow,
+                        Regions regions, Endpoints endpoints,
+                        List<TahoeDuration.RateRamp> outgoingRates,
+                        List<TahoeDuration.RateRamp> incomingRates,
+                        List<TahoeDuration.StyleEightGain> gains,
+                        List<TahoeDuration.StyleEightEffect> effects,
+                        List<TahoeDuration.SmartAutomation> automations,
+                        TahoeSmartClockPlan.PlaybackEndState outgoingEndState,
+                        TahoeSmartClockPlan.PlaybackEndState incomingEndState,
+                        double pivot, double offset) {
+        this(algorithm, style, lead, follow, regions, endpoints, outgoingRates, incomingRates,
+                gains, effects, automations, outgoingEndState, incomingEndState, pivot, offset, null);
+    }
+
     static TahoeTransitionPlan beat(TahoeBeatMatchedPlan plan,
                                     TahoeSmartClockPlan.PlaybackEndState outgoingEnd,
                                     TahoeSmartClockPlan.PlaybackEndState incomingEnd) {
+        return beat(plan, outgoingEnd, incomingEnd, null);
+    }
+
+    static TahoeTransitionPlan beat(TahoeBeatMatchedPlan plan,
+                                    TahoeSmartClockPlan.PlaybackEndState outgoingEnd,
+                                    TahoeSmartClockPlan.PlaybackEndState incomingEnd,
+                                    DspRecipe27 dspRecipe27) {
         Objects.requireNonNull(plan);
         var regions = new Regions(plan.outgoing().songStart(), plan.outgoing().songEnd(),
                 plan.incoming().songStart(), plan.incoming().songEnd());
@@ -77,7 +111,7 @@ record TahoeTransitionPlan(
                 plan.outgoingRates(), plan.incomingRates(), plan.gains(), plan.effects(), List.of(),
                 outgoingEnd, incomingEnd,
                 regions.incomingStart(),
-                plan.incoming().transitionStart() - plan.outgoing().transitionStart());
+                plan.incoming().transitionStart() - plan.outgoing().transitionStart(), dspRecipe27);
     }
 
     static TahoeTransitionPlan smart(int lead, int follow, int style,

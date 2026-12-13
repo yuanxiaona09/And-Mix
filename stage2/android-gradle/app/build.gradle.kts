@@ -10,8 +10,8 @@ val legacyAndroidDir = File(stageDir, "android")
 val sharedBuildDir = File(stageDir, "build")
 val depsDir = File(sharedBuildDir, "deps")
 
-val moduleVersionCode = 498
-val moduleVersionName = "0.6.0-beta14"
+val moduleVersionCode = 500
+val moduleVersionName = "0.6.0-beta16"
 
 val generatedFixtureDir = layout.buildDirectory.dir("generated/fixture").get().asFile
 val generatedLegacyJavaDir = layout.buildDirectory.dir("generated/legacy-java").get().asFile
@@ -22,7 +22,6 @@ val generatedJniDir = layout.buildDirectory.dir("generated/jniLibs").get().asFil
 val syncLegacyJava = tasks.register<Sync>("syncLegacyJava") {
     from(File(legacyAndroidDir, "src")) {
         include("*.java")
-        exclude("SettingsActivity.java")
     }
     into(File(generatedLegacyJavaDir, "dev/amautomix/diagnostics"))
 }

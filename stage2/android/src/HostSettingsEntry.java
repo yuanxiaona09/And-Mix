@@ -21,8 +21,6 @@ import java.util.function.Consumer;
  *  Settings screen (7.0.3 build 1626 and 7.1.0-beta build 1629). Uses its own
  *  InvocationHandler identity so it coexists cleanly with AM++'s "AM++" entry. */
 final class HostSettingsEntry {
-    static final String EXTRA_FROM_HOST = "amautomix.from_host";
-    static final String EXTRA_HOST_NIGHT_MODE = "amautomix.host_night_mode";
 
     private static final String MODULE_PACKAGE = "dev.amautomix.experimental";
     private static final String SETTINGS_ACTIVITY = "dev.amautomix.diagnostics.SettingsActivity";
@@ -35,7 +33,7 @@ final class HostSettingsEntry {
     private HostSettingsEntry() {}
 
     static void install(XposedInterface xposed, ClassLoader loader, long build,
-                        EmbeddedSettingsDialog.Bridge bridge, Consumer<String> log) {
+                        Consumer<String> log) {
         try {
             String viewModelMethodName;
             String composerClassName;
@@ -106,7 +104,7 @@ final class HostSettingsEntry {
 
             Runtime runtime = new Runtime(
                     loader, fragmentClass, getViewModel, getActivity, getView,
-                    categoryCtor, actionCtor, callbackClass, unit, categoryItems, actionCallback, bridge, log);
+                    categoryCtor, actionCtor, callbackClass, unit, categoryItems, actionCallback, log);
 
             xposed.hook(preferenceItems).setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE).intercept(chain -> {
                 Object original = chain.proceed();
@@ -220,7 +218,6 @@ final class HostSettingsEntry {
         private final Object unit;
         private final Field categoryItems;
         private final Field actionCallback;
-        private final EmbeddedSettingsDialog.Bridge bridge;
         private final Consumer<String> log;
         private final WeakHashMap<Object, Session> fragments = new WeakHashMap<>();
         private final WeakHashMap<Object, Session> viewModels = new WeakHashMap<>();
@@ -237,7 +234,6 @@ final class HostSettingsEntry {
                 Object unit,
                 Field categoryItems,
                 Field actionCallback,
-                EmbeddedSettingsDialog.Bridge bridge,
                 Consumer<String> log) {
             this.loader = loader;
             this.fragmentClass = fragmentClass;
@@ -250,7 +246,6 @@ final class HostSettingsEntry {
             this.unit = unit;
             this.categoryItems = categoryItems;
             this.actionCallback = actionCallback;
-            this.bridge = bridge;
             this.log = log;
         }
 
@@ -339,19 +334,10 @@ final class HostSettingsEntry {
                 Object actObj = getActivity.invoke(fragment);
                 if (!(actObj instanceof Activity activity)) return;
                 if (activity.isFinishing() || activity.isDestroyed()) return;
-                try {
-                    android.content.Intent couiIntent = new android.content.Intent()
-                            .setClassName("dev.amautomix.experimental",
-                                    SETTINGS_ACTIVITY)
-                            .addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK);
-                    activity.startActivity(couiIntent);
-                    log.accept("tahoe-host-settings-opened mode=coui-page");
-                    return;
-                } catch (Throwable ignored) {
-                    // Fallback to in-process dialog if activity launch is restricted.
-                }
-                EmbeddedSettingsDialog.show(activity, bridge);
-                log.accept("tahoe-host-settings-opened mode=embedded");
+                android.content.Intent couiIntent = new android.content.Intent()
+                        .setClassName(MODULE_PACKAGE, SETTINGS_ACTIVITY);
+                activity.startActivity(couiIntent);
+                log.accept("tahoe-host-settings-opened mode=coui-page");
             } catch (Throwable failure) {
                 log.accept("tahoe-host-settings-open-failed reason="
                         + failure.getClass().getSimpleName() + ":" + failure.getMessage());

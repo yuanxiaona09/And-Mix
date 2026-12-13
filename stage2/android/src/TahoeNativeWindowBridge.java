@@ -17,6 +17,11 @@ final class TahoeNativeWindowBridge {
         if (plan == null) return null;
         double windowStart = plan.regions().outgoingStart();
         double windowEnd = plan.regions().outgoingEnd();
+        double secondTrackOffset = windowStart;
+        if (plan.algorithm() == TahoePolicySelector.Algorithm.BEAT_MATCHED && plan.offset() > 1e-3) {
+            double songTime = TahoeBeatRatePlan.of(plan.outgoingRates()).songAtOutput(windowStart, plan.offset());
+            secondTrackOffset = Math.min(windowEnd, songTime);
+        }
         double outStart = windowStart;
         double outDuration = Math.max(0.001, windowEnd - windowStart);
         double inStart = windowStart;
@@ -48,7 +53,7 @@ final class TahoeNativeWindowBridge {
         }
         return new Window(Math.round(outStart * 1_000_000), Math.round(outDuration * 1_000_000),
                 Math.round(inStart * 1_000_000), Math.round(inDuration * 1_000_000),
-                Math.round(windowStart * 1_000_000));
+                Math.round(secondTrackOffset * 1_000_000));
     }
 
     /** {@code songDelta} is seconds from the outgoing song start, matching the
@@ -63,7 +68,13 @@ final class TahoeNativeWindowBridge {
      *  un-drained Smart 33/44 reverb tail. It never changes Beat or lane 1. */
     static float gain(TahoeTransitionPlan plan, int lane, double songDelta,
                       boolean smartTailHeld) {
+        return gain(plan, lane, songDelta, smartTailHeld, false);
+    }
+
+    static float gain(TahoeTransitionPlan plan, int lane, double songDelta,
+                      boolean smartTailHeld, boolean dsp27Armed) {
         if (plan == null || (lane != 0 && lane != 1)) return Float.NaN;
+        if (dsp27Armed && plan.dspRecipe27() != null) return 1f;
         if (plan.algorithm() == TahoePolicySelector.Algorithm.BEAT_MATCHED
                 || plan.algorithm() == TahoePolicySelector.Algorithm.DEAD_AIR) {
             TahoeDuration.StyleEightGain gain = laneGain(plan, lane);

@@ -11,15 +11,22 @@ import android.media.AudioManager;
 import android.media.AudioMixerAttributes;
 import android.media.AudioTrack;
 import android.media.VolumeProvider;
+import android.media.session.MediaController;
 import android.media.session.MediaSession;
+import android.media.session.PlaybackState;
 import android.os.Build;
 import android.os.PowerManager;
 import java.lang.ref.WeakReference;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 import java.util.WeakHashMap;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ScheduledFuture;
+import java.util.concurrent.ScheduledThreadPoolExecutor;
+import java.util.concurrent.TimeUnit;
 import java.util.function.Consumer;
 
 /** Stage 3 Exclusive Output Router (Phase 2 + Phase 3 Dual-Mode, Zero-Contention).
@@ -42,7 +49,8 @@ import java.util.function.Consumer;
  *    alignment against the primary lane's transition start frame. */
 public final class TahoeExclusiveOutput {
     private static final String ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION";
-    private static final int VOLUME_KEY_STEP_PERCENT = 3;
+    private static final int REMOTE_VOLUME_MAX_STEPS = 33;
+    private static final long VOLUME_SAVE_DELAY_MS = 80;
 
     private static final ThreadLocal<Boolean> INTERNAL_HOST_CALL =
             ThreadLocal.withInitial(() -> Boolean.FALSE);
@@ -92,20 +100,38 @@ public final class TahoeExclusiveOutput {
                 t.setDaemon(true);
                 return t;
             });
-    private final java.util.concurrent.atomic.AtomicBoolean volumeWorkScheduled =
-            new java.util.concurrent.atomic.AtomicBoolean(false);
-    private volatile boolean pendingMirrorSystemVolume = false;
-    private volatile String pendingPersistDacKey = null;
-    private volatile int pendingPersistPercent = -1;
-    private volatile long lastVolumePersistNs = 0L;
+    private final Object volumeLock = new Object();
+    private final ScheduledThreadPoolExecutor volumeSideEffects = new ScheduledThreadPoolExecutor(1, r -> {
+        Thread t = new Thread(r, "tahoe-volume-save");
+        t.setDaemon(true);
+        return t;
+    });
+    private boolean volumeWorkScheduled;
+    private boolean hardwareVolumePending;
+    private final Map<String, Integer> pendingVolumePercents = new HashMap<>();
+    private ScheduledFuture<?> pendingVolumeSave;
+    private long volumeSaveSequence;
+    private int preMutePercent = DacVolumeStore.DEFAULT_NEW_DAC_PERCENT;
+
+    private static final class HostSessionState {
+        boolean active;
+        boolean playing;
+        long priority;
+        AudioAttributes localAttributes;
+        VolumeProvider remoteProvider;
+    }
+
+    @FunctionalInterface
+    interface SessionCall {
+        Object proceed() throws Throwable;
+    }
 
     private final Object sessionLock = new Object();
+    private final WeakHashMap<MediaSession, HostSessionState> hostSessions = new WeakHashMap<>();
+    private long hostSessionPriority;
     private WeakReference<MediaSession> activeMediaSessionRef;
-    private AudioAttributes savedLocalAudioAttributes;
     private VolumeProvider activeVolumeProvider;
     private int activeVolumeProviderControl = -1;
-    private volatile boolean remoteVolumeAttached = false;
-    private volatile int preMutePercent = DacVolumeStore.DEFAULT_NEW_DAC_PERCENT;
     private final ConcurrentHashMap<String, Boolean> hwVolSupportCache = new ConcurrentHashMap<>();
 
     private Context appContext;
@@ -160,6 +186,7 @@ public final class TahoeExclusiveOutput {
 
     public TahoeExclusiveOutput(Consumer<String> logger) {
         this.logger = logger != null ? logger : ignored -> {};
+        volumeSideEffects.setRemoveOnCancelPolicy(true);
         this.uacOutput = new TahoeUacOutput(this.logger);
     }
 
@@ -187,13 +214,17 @@ public final class TahoeExclusiveOutput {
         String nextBits = (outputBits == null || outputBits.isEmpty()) ? "auto" : outputBits;
         String nextVolMode = normalizeVolMode(volMode);
         this.preferredBits = nextBits;
-        boolean volModeChanged = !nextVolMode.equals(this.volumeMode);
-        this.volumeMode = nextVolMode;
-        boolean wasEnabled = this.enabled;
-        this.enabled = enabled;
+        boolean volModeChanged;
+        boolean wasEnabled;
+        synchronized (volumeLock) {
+            volModeChanged = !nextVolMode.equals(this.volumeMode);
+            wasEnabled = this.enabled;
+            this.enabled = enabled;
+            if (!enabled || !wasEnabled) this.volumeMode = nextVolMode;
+            if (!enabled) hardwareVolumeActive = false;
+        }
         if (!enabled && wasEnabled) {
             reconfigureRequested = false;
-            hardwareVolumeActive = false;
             mixer.wakeSecondaryWriters();
             snapshotAndClearLanesForRelease();
             synchronized (ioLock) {
@@ -292,21 +323,19 @@ public final class TahoeExclusiveOutput {
             normalized = ModuleSettings.VOL_MODE_DIGITAL;
         }
         String key = resolveCurrentDacKey();
-        if (key != null && !key.isEmpty()) {
-            activeDacKey = key;
-            if (volumeStore != null) {
-                normalized = volumeStore.setMode(key, normalized);
+        if (key != null && !key.isEmpty() && volumeStore != null) {
+            normalized = volumeStore.setMode(key, normalized);
+        }
+        synchronized (volumeLock) {
+            this.volumeMode = normalized;
+            if (enabled) {
+                if (!ModuleSettings.VOL_MODE_HARDWARE.equals(normalized)) hardwareVolumeActive = false;
+                publishDigitalGainLocked(false);
+                scheduleHardwareVolumeLocked();
             }
         }
-        this.volumeMode = normalized;
-        if (enabled) {
-            applyVolumeModeLive(false);
-            syncRemoteVolumeProvider();
-        }
-        Runnable listener = volumeChangeListener;
-        if (listener != null) {
-            try { listener.run(); } catch (Throwable ignored) {}
-        }
+        if (enabled) syncRemoteVolumeProvider();
+        notifyVolumeChanged();
         return normalized;
     }
 
@@ -324,114 +353,101 @@ public final class TahoeExclusiveOutput {
     public int currentDacVolumePercent() {
         if (ModuleSettings.VOL_MODE_FIXED_0DB.equals(currentDacVolumeMode())) return 100;
         String key = resolveCurrentDacKey();
-        if (key != null && !key.isEmpty() && volumeStore != null) {
-            if (!key.equals(activeDacKey)) {
-                activeDacKey = key;
-                activeVolumePercent = volumeStore.getOrInitPercent(key);
+        if (key != null && !key.isEmpty() && volumeStore != null && !key.equals(activeDacKey)) {
+            int saved = volumeStore.getOrInitPercent(key);
+            synchronized (volumeLock) {
+                if (!key.equals(activeDacKey)) {
+                    activeDacKey = key;
+                    activeVolumePercent = pendingVolumePercents.getOrDefault(key, saved);
+                }
             }
         }
         return activeVolumePercent;
     }
 
-    /** Updates and persists the current DAC's volume (0..100%) and applies it
-     *  immediately to hardware Feature Unit or high-precision digital gain. */
+    /** Applies the settings slider value. Its receiver sends the final status reply. */
     public int setDacVolumePercent(int percent) {
         return setDacVolumePercentInternal(percent, true);
     }
 
     private int setDacVolumePercentInternal(int percent, boolean mirrorSystem) {
-        if (ModuleSettings.VOL_MODE_FIXED_0DB.equals(volumeMode)) {
-            return 100;
-        }
-        int clamped = DacVolumeStore.clampPercent(percent);
-        if (clamped > 0) preMutePercent = clamped;
         String key = uacOutput.isOpen() ? uacOutput.activeDeviceKey() : activeDacKey;
-        if (key == null || key.isEmpty()) {
-            key = resolveCurrentDacKey();
-        }
-        if (key != null && !key.isEmpty()) {
-            activeDacKey = key;
-        }
-        activeVolumePercent = clamped;
-        // Digital gain update is a lock-free float write — apply immediately whenever
-        // hardware Feature Unit volume is not actively controlling the DAC.
-        if (!hardwareVolumeActive) {
-            volume.setRatio(clamped / 100.0f);
-            if (uacOutput.isOpen()) {
-                uacOutput.setDigitalGain(volume.targetGain(), false);
+        if (key == null || key.isEmpty()) key = resolveCurrentDacKey();
+        int clamped = DacVolumeStore.clampPercent(percent);
+        synchronized (volumeLock) {
+            if (ModuleSettings.VOL_MODE_FIXED_0DB.equals(volumeMode)) return 100;
+            activeVolumePercent = clamped;
+            if (clamped > 0) preMutePercent = clamped;
+            if (enabled && ModuleSettings.VOL_MODE_HARDWARE.equals(volumeMode)) {
+                scheduleHardwareVolumeLocked();
             }
+            publishDigitalGainLocked(false);
+            if (key != null && !key.isEmpty()) {
+                activeDacKey = key;
+                pendingVolumePercents.put(key, clamped);
+            }
+            scheduleVolumeSaveLocked(mirrorSystem);
         }
-        // Update MediaSession Remote VolumeProvider synchronously so the system
-        // volume bar tracks hardware volume keys with zero latency.
-        if (remoteVolumeAttached) {
-            synchronized (sessionLock) {
-                if (activeVolumeProvider != null
-                        && activeVolumeProvider.getCurrentVolume() != clamped) {
-                    try {
-                        activeVolumeProvider.setCurrentVolume(clamped);
-                    } catch (Throwable ignored) {}
+        synchronized (sessionLock) {
+            updateProviderVolumeLocked();
+        }
+        return clamped;
+    }
+
+    private void scheduleHardwareVolumeLocked() {
+        if (!uacOutput.isHardwareVolumeSupported()) return;
+        hardwareVolumePending = true;
+        if (volumeWorkScheduled) return;
+        volumeWorkScheduled = true;
+        volumeWorker.execute(this::drainHardwareVolume);
+    }
+
+    private void drainHardwareVolume() {
+        while (true) {
+            synchronized (volumeLock) {
+                if (!hardwareVolumePending) {
+                    volumeWorkScheduled = false;
+                    return;
                 }
+                hardwareVolumePending = false;
+            }
+            try {
+                if (enabled) applyVolumeModeLive(false);
+            } catch (RuntimeException failure) {
+                emit("tahoe-exclusive-hwvol-error reason=" + failure.getClass().getSimpleName());
             }
         }
+    }
+
+    private void scheduleVolumeSaveLocked(boolean mirrorSystem) {
+        long sequence = ++volumeSaveSequence;
+        if (pendingVolumeSave != null) pendingVolumeSave.cancel(false);
+        pendingVolumeSave = volumeSideEffects.schedule(
+                () -> saveVolume(sequence, mirrorSystem), VOLUME_SAVE_DELAY_MS, TimeUnit.MILLISECONDS);
+    }
+
+    private void saveVolume(long sequence, boolean mirrorSystem) {
+        Map<String, Integer> latest;
+        int percent;
+        synchronized (volumeLock) {
+            if (sequence != volumeSaveSequence) return;
+            latest = new HashMap<>(pendingVolumePercents);
+            percent = activeVolumePercent;
+        }
+        if (mirrorSystem) mirrorPercentToSystemVolumeBar(percent);
+        for (var entry : latest.entrySet()) {
+            if (volumeStore != null) volumeStore.setPercent(entry.getKey(), entry.getValue());
+            synchronized (volumeLock) {
+                pendingVolumePercents.remove(entry.getKey(), entry.getValue());
+            }
+        }
+    }
+
+    private void notifyVolumeChanged() {
         Runnable listener = volumeChangeListener;
         if (listener != null) {
             try { listener.run(); } catch (Throwable ignored) {}
         }
-        // Offload blocking USB Feature Unit controlTransfer + disk persistence +
-        // silent STREAM_MUSIC mirroring onto a single coalescing worker thread.
-        scheduleVolumeApplyAsync(key, clamped, mirrorSystem);
-        return clamped;
-    }
-
-    private void scheduleVolumeApplyAsync(String dacKey, int percent, boolean mirrorSystem) {
-        if (dacKey != null && !dacKey.isEmpty()) {
-            pendingPersistDacKey = dacKey;
-            pendingPersistPercent = percent;
-        }
-        if (mirrorSystem) {
-            pendingMirrorSystemVolume = true;
-        }
-        if (!volumeWorkScheduled.compareAndSet(false, true)) {
-            return;
-        }
-        volumeWorker.execute(() -> {
-            try {
-                while (true) {
-                    volumeWorkScheduled.set(false);
-                    int pct = activeVolumePercent;
-                    String key = pendingPersistDacKey;
-                    int persistPct = pendingPersistPercent;
-                    boolean mirror = pendingMirrorSystemVolume;
-                    pendingMirrorSystemVolume = false;
-                    // Apply hardware/digital volume FIRST so USB controlTransfer has zero
-                    // disk I/O or AudioManager Binder IPC latency ahead of it.
-                    if (enabled) {
-                        applyVolumeModeLive(false);
-                    }
-                    // Coalesce disk persistence and system volume bar mirroring so rapid
-                    // slider drags or volume key presses never stall the volume worker.
-                    long nowNs = System.nanoTime();
-                    boolean settled = (activeVolumePercent == pct);
-                    if (settled || (nowNs - lastVolumePersistNs) >= 250_000_000L) {
-                        lastVolumePersistNs = nowNs;
-                        if (key != null && !key.isEmpty() && persistPct >= 0 && volumeStore != null) {
-                            volumeStore.setPercent(key, persistPct);
-                        }
-                        if (enabled && mirror) {
-                            mirrorPercentToSystemVolumeBar(pct);
-                        }
-                    }
-                    if (activeVolumePercent == pct && !pendingMirrorSystemVolume) {
-                        break;
-                    }
-                    if (!volumeWorkScheduled.compareAndSet(false, true)) {
-                        break;
-                    }
-                }
-            } catch (Throwable ignored) {
-                volumeWorkScheduled.set(false);
-            }
-        });
     }
 
     public boolean isInternalSessionCall() {
@@ -445,159 +461,203 @@ public final class TahoeExclusiveOutput {
         return key != null && !key.isEmpty();
     }
 
-    /** Registers Apple Music's active MediaSession so Exclusive mode can attach
-     *  an independent Cast/Remote VolumeProvider (0..100%) like Salt Player. */
-    public void onHostMediaSessionActive(MediaSession session, boolean active) {
-        if (session == null) return;
+    Object onHostMediaSessionActive(MediaSession session, SessionCall call) throws Throwable {
         synchronized (sessionLock) {
-            MediaSession current = activeMediaSessionRef != null ? activeMediaSessionRef.get() : null;
-            if (active) {
-                if (current != session) {
-                    activeMediaSessionRef = new WeakReference<>(session);
-                    remoteVolumeAttached = false;
-                    activeVolumeProvider = null;
-                    activeVolumeProviderControl = -1;
-                }
-            } else if (current == session) {
-                restoreLocalPlaybackLocked(session);
-                return;
-            }
+            Object result = call.proceed();
+            var state = hostSessions.computeIfAbsent(session, ignored -> new HostSessionState());
+            boolean active = session.isActive();
+            if (active && !state.active) state.priority = ++hostSessionPriority;
+            state.active = active;
+            syncRemoteVolumeProvider();
+            return result;
         }
-        syncRemoteVolumeProvider();
     }
 
-    public void onHostMediaSessionReleased(MediaSession session) {
-        if (session == null) return;
+    Object onHostMediaSessionPlaybackState(MediaSession session, PlaybackState playbackState,
+                                           SessionCall call) throws Throwable {
         synchronized (sessionLock) {
-            MediaSession current = activeMediaSessionRef != null ? activeMediaSessionRef.get() : null;
-            if (current == session) {
+            Object result = call.proceed();
+            var state = hostSessions.computeIfAbsent(session, ignored -> new HostSessionState());
+            boolean playing = playbackState != null && playbackState.getState() == PlaybackState.STATE_PLAYING;
+            if (playing && !state.playing) state.priority = ++hostSessionPriority;
+            state.playing = playing;
+            state.active = session.isActive();
+            syncRemoteVolumeProvider();
+            return result;
+        }
+    }
+
+    Object onHostMediaSessionReleased(MediaSession session, SessionCall call) throws Throwable {
+        synchronized (sessionLock) {
+            Object result = call.proceed();
+            hostSessions.remove(session);
+            if (activeMediaSessionRef != null && activeMediaSessionRef.get() == session) {
                 activeMediaSessionRef = null;
                 activeVolumeProvider = null;
-                activeVolumeProviderControl = -1;
-                remoteVolumeAttached = false;
             }
+            syncRemoteVolumeProvider();
+            return result;
         }
     }
 
-    /** Intercepts Apple Music's own {@code setPlaybackToLocal(AudioAttributes)}
-     *  so track changes or audio focus transitions cannot clobber our Remote
-     *  VolumeProvider while USB Exclusive is active. Returns true if blocked. */
-    public boolean onHostSetPlaybackToLocal(MediaSession session, AudioAttributes attrs) {
-        if (session == null) return false;
+    Object onHostSetPlaybackToLocal(MediaSession session, AudioAttributes attrs, SessionCall call) throws Throwable {
+        return onHostSetPlaybackRoute(session, attrs, null, call);
+    }
+
+    Object onHostSetPlaybackToRemote(MediaSession session, VolumeProvider provider, SessionCall call) throws Throwable {
+        return onHostSetPlaybackRoute(session, null, provider, call);
+    }
+
+    private Object onHostSetPlaybackRoute(MediaSession session, AudioAttributes attrs, VolumeProvider provider,
+                                          SessionCall call) throws Throwable {
         synchronized (sessionLock) {
-            if (attrs != null) savedLocalAudioAttributes = attrs;
-            if (activeMediaSessionRef == null || activeMediaSessionRef.get() == null) {
-                activeMediaSessionRef = new WeakReference<>(session);
-            }
-            if (shouldUseRemoteVolumeBar() && remoteVolumeAttached) {
-                return true;
-            }
+            boolean owned = activeVolumeProvider != null && activeMediaSessionRef != null
+                    && activeMediaSessionRef.get() == session;
+            boolean keepRemote = owned && shouldUseRemoteVolumeBar();
+            Object result = keepRemote ? null : call.proceed();
+            var state = hostSessions.computeIfAbsent(session, ignored -> new HostSessionState());
+            state.active = session.isActive();
+            if (attrs != null) state.localAttributes = attrs;
+            state.remoteProvider = provider;
+            if (owned && !keepRemote) activeVolumeProvider = null;
+            syncRemoteVolumeProvider();
+            return result;
         }
-        return false;
     }
 
     private void syncRemoteVolumeProvider() {
         synchronized (sessionLock) {
-            MediaSession session = activeMediaSessionRef != null ? activeMediaSessionRef.get() : null;
+            MediaSession previous = activeMediaSessionRef != null ? activeMediaSessionRef.get() : null;
+            MediaSession session = null;
+            HostSessionState best = null;
+            if (shouldUseRemoteVolumeBar()) {
+                for (var entry : hostSessions.entrySet()) {
+                    var state = entry.getValue();
+                    if (!state.active) continue;
+                    if (best == null || (state.playing && !best.playing)
+                            || (state.playing == best.playing && state.priority > best.priority)) {
+                        session = entry.getKey();
+                        best = state;
+                    }
+                }
+            }
+            if (previous != session) {
+                if (previous != null && activeVolumeProvider != null) {
+                    restoreHostPlaybackLocked(previous, hostSessions.get(previous));
+                }
+                activeMediaSessionRef = session != null ? new WeakReference<>(session) : null;
+                activeVolumeProvider = null;
+            }
             if (session == null) {
-                remoteVolumeAttached = false;
+                activeVolumeProvider = null;
                 return;
             }
-            if (!shouldUseRemoteVolumeBar()) {
-                restoreLocalPlaybackLocked(session);
-                return;
+            if (activeVolumeProvider == null && best.localAttributes == null && best.remoteProvider == null) {
+                try {
+                    var info = session.getController().getPlaybackInfo();
+                    if (info != null) best.localAttributes = info.getAudioAttributes();
+                } catch (RuntimeException ignored) {}
             }
-            boolean isFixed = ModuleSettings.VOL_MODE_FIXED_0DB.equals(volumeMode);
-            int desiredControl = isFixed
-                    ? VolumeProvider.VOLUME_CONTROL_FIXED
-                    : VolumeProvider.VOLUME_CONTROL_ABSOLUTE;
-            int desiredVol = isFixed ? 100 : DacVolumeStore.clampPercent(activeVolumePercent);
-            if (!remoteVolumeAttached || activeVolumeProvider == null
-                    || activeVolumeProviderControl != desiredControl) {
-                VolumeProvider provider = new VolumeProvider(desiredControl, 100, desiredVol) {
-                    @Override public void onSetVolumeTo(int volume) {
-                        if (ModuleSettings.VOL_MODE_FIXED_0DB.equals(TahoeExclusiveOutput.this.volumeMode)) {
-                            setCurrentVolume(100);
-                            return;
-                        }
-                        int applied = setDacVolumePercent(volume);
-                        setCurrentVolume(applied);
-                    }
-
-                    @Override public void onAdjustVolume(int direction) {
-                        if (ModuleSettings.VOL_MODE_FIXED_0DB.equals(TahoeExclusiveOutput.this.volumeMode)) {
-                            setCurrentVolume(100);
-                            return;
-                        }
-                        int cur = activeVolumePercent;
-                        int next = cur;
-                        if (direction == AudioManager.ADJUST_SAME) {
-                            setCurrentVolume(cur);
-                            return;
-                        } else if (direction == AudioManager.ADJUST_MUTE) {
-                            if (cur > 0) preMutePercent = cur;
-                            next = 0;
-                        } else if (direction == AudioManager.ADJUST_UNMUTE) {
-                            next = cur == 0 ? Math.max(10, preMutePercent) : cur;
-                        } else if (direction == AudioManager.ADJUST_TOGGLE_MUTE) {
-                            if (cur > 0) {
-                                preMutePercent = cur;
-                                next = 0;
-                            } else {
-                                next = Math.max(10, preMutePercent);
-                            }
-                        } else if (direction > 0) {
-                            next = cur + VOLUME_KEY_STEP_PERCENT;
-                        } else if (direction < 0) {
-                            next = cur - VOLUME_KEY_STEP_PERCENT;
-                        }
-                        int applied = setDacVolumePercent(next);
-                        setCurrentVolume(applied);
-                    }
-                };
+            boolean fixed = ModuleSettings.VOL_MODE_FIXED_0DB.equals(volumeMode);
+            int control = fixed ? VolumeProvider.VOLUME_CONTROL_FIXED : VolumeProvider.VOLUME_CONTROL_ABSOLUTE;
+            VolumeProvider provider = activeVolumeProvider;
+            if (provider == null || activeVolumeProviderControl != control) {
+                provider = createRemoteVolumeProvider(control, fixed);
+            }
+            if (provider != activeVolumeProvider || !isRemotePlayback(session)) {
                 INTERNAL_SESSION_CALL.set(Boolean.TRUE);
                 try {
                     session.setPlaybackToRemote(provider);
                     activeVolumeProvider = provider;
-                    activeVolumeProviderControl = desiredControl;
-                    remoteVolumeAttached = true;
-                    emit("tahoe-exclusive-remote-vol attached control="
-                            + (isFixed ? "fixed" : "absolute")
-                            + " pct=" + desiredVol + "% dacKey=" + activeDacKey);
-                } catch (Throwable failure) {
+                    activeVolumeProviderControl = control;
+                    emit("tahoe-exclusive-remote-vol attached pct=" + activeVolumePercent);
+                } catch (RuntimeException failure) {
                     emit("tahoe-exclusive-remote-vol-error reason=" + failure.getClass().getSimpleName());
                 } finally {
-                    INTERNAL_SESSION_CALL.set(Boolean.FALSE);
+                    INTERNAL_SESSION_CALL.remove();
                 }
-            } else {
-                try {
-                    if (activeVolumeProvider.getCurrentVolume() != desiredVol) {
-                        activeVolumeProvider.setCurrentVolume(desiredVol);
-                    }
-                } catch (Throwable ignored) {}
             }
+            updateProviderVolumeLocked();
         }
     }
 
-    private void restoreLocalPlaybackLocked(MediaSession session) {
-        if (!remoteVolumeAttached) return;
-        AudioAttributes attrs = savedLocalAudioAttributes != null
-                ? savedLocalAudioAttributes
-                : new AudioAttributes.Builder()
+    private static boolean isRemotePlayback(MediaSession session) {
+        try {
+            var info = session.getController().getPlaybackInfo();
+            return info != null && info.getPlaybackType() == MediaController.PlaybackInfo.PLAYBACK_TYPE_REMOTE;
+        } catch (RuntimeException failure) {
+            return false;
+        }
+    }
+
+    private VolumeProvider createRemoteVolumeProvider(int control, boolean fixed) {
+        int initial = fixed ? REMOTE_VOLUME_MAX_STEPS : percentToStep(activeVolumePercent);
+        return new VolumeProvider(control, REMOTE_VOLUME_MAX_STEPS, initial) {
+            @Override public void onSetVolumeTo(int step) {
+                synchronized (sessionLock) {
+                    if (this != activeVolumeProvider || fixed) return;
+                    setDacVolumePercentInternal(stepToPercent(step), true);
+                }
+                notifyVolumeChanged();
+            }
+
+            @Override public void onAdjustVolume(int direction) {
+                synchronized (sessionLock) {
+                    if (this != activeVolumeProvider || fixed || direction == AudioManager.ADJUST_SAME) return;
+                    int current;
+                    int unmuted;
+                    synchronized (volumeLock) {
+                        current = activeVolumePercent;
+                        unmuted = Math.max(10, preMutePercent);
+                    }
+                    int percent = switch (direction) {
+                        case AudioManager.ADJUST_MUTE -> 0;
+                        case AudioManager.ADJUST_UNMUTE -> current == 0 ? unmuted : current;
+                        case AudioManager.ADJUST_TOGGLE_MUTE -> current == 0 ? unmuted : 0;
+                        default -> stepToPercent(percentToStep(current) + Integer.signum(direction));
+                    };
+                    setDacVolumePercentInternal(percent, true);
+                }
+                notifyVolumeChanged();
+            }
+        };
+    }
+
+    private static int stepToPercent(int step) {
+        return Math.round(Math.max(0, Math.min(step, REMOTE_VOLUME_MAX_STEPS)) * 100f / REMOTE_VOLUME_MAX_STEPS);
+    }
+
+    private static int percentToStep(int percent) {
+        return Math.round(DacVolumeStore.clampPercent(percent) * REMOTE_VOLUME_MAX_STEPS / 100f);
+    }
+
+    private void updateProviderVolumeLocked() {
+        if (activeVolumeProvider == null) return;
+        int step = activeVolumeProviderControl == VolumeProvider.VOLUME_CONTROL_FIXED
+                ? REMOTE_VOLUME_MAX_STEPS : percentToStep(activeVolumePercent);
+        if (activeVolumeProvider.getCurrentVolume() != step) {
+            try { activeVolumeProvider.setCurrentVolume(step); } catch (RuntimeException ignored) {}
+        }
+    }
+
+    private void restoreHostPlaybackLocked(MediaSession session, HostSessionState state) {
+        INTERNAL_SESSION_CALL.set(Boolean.TRUE);
+        try {
+            if (state != null && state.remoteProvider != null) {
+                session.setPlaybackToRemote(state.remoteProvider);
+            } else {
+                AudioAttributes attrs = state != null ? state.localAttributes : null;
+                if (attrs == null) attrs = new AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
                         .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
                         .build();
-        INTERNAL_SESSION_CALL.set(Boolean.TRUE);
-        try {
-            session.setPlaybackToLocal(attrs);
-        } catch (Throwable ignored) {
+                session.setPlaybackToLocal(attrs);
+            }
+        } catch (RuntimeException failure) {
+            emit("tahoe-exclusive-remote-vol-restore-error reason=" + failure.getClass().getSimpleName());
         } finally {
-            INTERNAL_SESSION_CALL.set(Boolean.FALSE);
+            INTERNAL_SESSION_CALL.remove();
         }
-        activeVolumeProvider = null;
-        activeVolumeProviderControl = -1;
-        remoteVolumeAttached = false;
-        emit("tahoe-exclusive-remote-vol restored-local");
     }
 
     /** Keeps Android's STREAM_MUSIC volume bar 1:1 aligned with the DAC's saved
@@ -647,65 +707,64 @@ public final class TahoeExclusiveOutput {
 
     private void resolveActiveDacProfile(boolean snap) {
         String key = resolveCurrentDacKey();
-        if (key != null && !key.isEmpty()) {
-            activeDacKey = key;
-            if (volumeStore != null) {
-                activeVolumePercent = volumeStore.getOrInitPercent(key);
-                if (activeVolumePercent > 0) preMutePercent = activeVolumePercent;
-                boolean hwAllowed = !isHardwareVolumeUnsupported();
-                String savedMode = volumeStore.getSavedMode(key);
-                if (savedMode != null) {
-                    if (ModuleSettings.VOL_MODE_HARDWARE.equals(savedMode) && !hwAllowed) {
-                        this.volumeMode = volumeStore.setMode(key, ModuleSettings.VOL_MODE_DIGITAL);
-                    } else {
-                        this.volumeMode = savedMode;
-                    }
-                } else {
-                    this.volumeMode = volumeStore.getOrInitMode(key, hwAllowed);
+        if (key != null && !key.isEmpty() && volumeStore != null) {
+            int saved = volumeStore.getOrInitPercent(key);
+            boolean hwAllowed = !isHardwareVolumeUnsupported();
+            String savedMode = volumeStore.getSavedMode(key);
+            if (savedMode == null) {
+                savedMode = volumeStore.getOrInitMode(key, hwAllowed);
+            } else if (ModuleSettings.VOL_MODE_HARDWARE.equals(savedMode) && !hwAllowed) {
+                savedMode = volumeStore.setMode(key, ModuleSettings.VOL_MODE_DIGITAL);
+            }
+            synchronized (volumeLock) {
+                if (!key.equals(activeDacKey)) {
+                    activeVolumePercent = pendingVolumePercents.getOrDefault(key, saved);
+                    activeDacKey = key;
                 }
+                if (activeVolumePercent > 0) preMutePercent = activeVolumePercent;
+                volumeMode = savedMode;
             }
         }
         applyVolumeModeLive(snap);
-        mirrorPercentToSystemVolumeBar(activeVolumePercent);
+        synchronized (volumeLock) {
+            scheduleVolumeSaveLocked(true);
+        }
     }
 
     private void applyVolumeModeLive(boolean snap) {
-        String mode = this.volumeMode;
-        int pct = this.activeVolumePercent;
-        if (ModuleSettings.VOL_MODE_FIXED_0DB.equals(mode)) {
-            if (uacOutput.isOpen() && uacOutput.isHardwareVolumeSupported()) {
-                uacOutput.setHardwareVolume0dB();
+        synchronized (uacOutput) {
+            String mode;
+            int percent;
+            synchronized (volumeLock) {
+                if (!snap && (!enabled || !activeDacKey.equals(uacOutput.activeDeviceKey()))) return;
+                mode = volumeMode;
+                percent = activeVolumePercent;
             }
-            hardwareVolumeActive = false;
-            if (snap) volume.snapToRatio(1.0f);
-            else volume.setRatio(1.0f);
-            if (uacOutput.isOpen()) uacOutput.setDigitalGain(1.0f, snap);
-            return;
-        }
-        if (ModuleSettings.VOL_MODE_HARDWARE.equals(mode)
-                && uacOutput.isOpen()
-                && uacOutput.isHardwareVolumeSupported()) {
-            if (uacOutput.setHardwareVolumePercent(pct)) {
-                hardwareVolumeActive = true;
-                // DAC chip performs the attenuation; keep digital PCM at unity 1.0 (bit-perfect).
-                if (snap) volume.snapToRatio(1.0f);
-                else volume.setRatio(1.0f);
-                uacOutput.setDigitalGain(1.0f, snap);
-                return;
+            boolean hardware = false;
+            if (uacOutput.isHardwareVolumeSupported()) {
+                if (ModuleSettings.VOL_MODE_HARDWARE.equals(mode)) {
+                    hardware = uacOutput.setHardwareVolumePercent(percent);
+                }
+                if (!hardware) uacOutput.setHardwareVolume0dB();
+            }
+            synchronized (volumeLock) {
+                if (!mode.equals(volumeMode)) return;
+                boolean nextHardwareActive = enabled && hardware;
+                if (snap || hardwareVolumeActive != nextHardwareActive) {
+                    hardwareVolumeActive = nextHardwareActive;
+                    // A newer slider target may arrive during the Feature Unit transfer.
+                    publishDigitalGainLocked(snap);
+                }
             }
         }
-        // High-precision digital volume (explicitly selected, or graceful fallback when
-        // DAC lacks a UAC Feature Unit / BIT_PERFECT fallback mode).
-        if (uacOutput.isOpen() && uacOutput.isHardwareVolumeSupported()) {
-            uacOutput.setHardwareVolume0dB();
-        }
-        hardwareVolumeActive = false;
-        float ratio = pct / 100.0f;
+    }
+
+    private void publishDigitalGainLocked(boolean snap) {
+        float ratio = hardwareVolumeActive || ModuleSettings.VOL_MODE_FIXED_0DB.equals(volumeMode)
+                ? 1.0f : activeVolumePercent / 100.0f;
         if (snap) volume.snapToRatio(ratio);
         else volume.setRatio(ratio);
-        if (uacOutput.isOpen()) {
-            uacOutput.setDigitalGain(volume.targetGain(), snap);
-        }
+        if (uacOutput.isOpen()) uacOutput.setDigitalGain(volume.targetGain(), snap);
     }
 
     public boolean isInternalHostCall() {
@@ -1009,14 +1068,16 @@ public final class TahoeExclusiveOutput {
 
     public void onDacDisconnected() {
         reconfigureRequested = false;
-        hardwareVolumeActive = false;
-        activeDacKey = "";
         mixer.wakeSecondaryWriters();
         snapshotAndClearLanesForRelease();
         synchronized (ioLock) {
             if (uacOutput.isOpen() || exclusiveTrack != null || boundDevice != null) {
                 releaseExclusiveTrack("dac-disconnected");
             }
+        }
+        synchronized (volumeLock) {
+            hardwareVolumeActive = false;
+            activeDacKey = "";
         }
         syncRemoteVolumeProvider();
     }
@@ -1685,6 +1746,10 @@ public final class TahoeExclusiveOutput {
             uacOutput.close(reason);
         }
         this.uacActive = false;
+        synchronized (volumeLock) {
+            hardwareVolumeActive = false;
+            publishDigitalGainLocked(false);
+        }
         AudioTrack old = this.exclusiveTrack;
         this.exclusiveTrack = null;
         this.bitPerfectActive = false;
@@ -1872,6 +1937,7 @@ public final class TahoeExclusiveOutput {
                 if (max <= 0) return;
                 int targetPct = DacVolumeStore.clampPercent(Math.round(newVal * 100.0f / max));
                 setDacVolumePercentInternal(targetPct, false);
+                notifyVolumeChanged();
             }
         };
         try {

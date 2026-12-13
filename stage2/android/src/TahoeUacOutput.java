@@ -66,7 +66,8 @@ public final class TahoeUacOutput {
     private boolean hwVolUseChannels = false;
     private boolean hwVolMuted = false;
 
-    private long nativeHandle = 0L;
+    private final Object digitalGainLock = new Object();
+    private volatile long nativeHandle = 0L;
     private int activeRate = 0;
     private int activeChannels = 0;
     private int activeEncoding = 0;
@@ -330,8 +331,11 @@ public final class TahoeUacOutput {
     }
 
     public synchronized void close(String reason) {
-        long h = nativeHandle;
-        nativeHandle = 0L;
+        long h;
+        synchronized (digitalGainLock) {
+            h = nativeHandle;
+            nativeHandle = 0L;
+        }
         if (h != 0L) {
             nativeStop(h);
         }
@@ -519,7 +523,8 @@ public final class TahoeUacOutput {
             int rc = conn.controlTransfer(
                     UAC2_REQ_TYPE_SET_CLASS_IF, UAC2_CS_CUR,
                     (FU_VOLUME_CONTROL << 8), wIndex, payload, 2, 120);
-            if (rc >= 0) return true;
+            if (rc == payload.length) return true;
+            hwVolUseChannels = true;
         }
         // Fallback or channel-only FU: write Left (1) and Right (2).
         int rc1 = conn.controlTransfer(
@@ -739,11 +744,11 @@ public final class TahoeUacOutput {
 
     private static native void nativeStop(long handle);
 
-    /** Sets lock-free digital gain applied at the 8 ms USB URB boundary (bypassing the 500 ms ring latency). */
+    /** Sets gain at the USB URB boundary without waiting for Feature Unit transfers. */
     public void setDigitalGain(float gain, boolean snap) {
-        long h = nativeHandle;
-        if (h != 0L) {
-            nativeSetDigitalGain(h, gain, snap ? 1 : 0);
+        synchronized (digitalGainLock) {
+            long h = nativeHandle;
+            if (h != 0L) nativeSetDigitalGain(h, gain, snap ? 1 : 0);
         }
     }
 

@@ -23,6 +23,7 @@
             android:name="dev.amautomix.diagnostics.SettingsActivity"
             android:exported="true"
             android:label="And-Mix"
+            android:excludeFromRecents="true"
             android:launchMode="singleTop"
             android:theme="@style/Theme.AutoMix.Coui" />
 

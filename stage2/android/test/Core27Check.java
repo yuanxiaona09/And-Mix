@@ -1,0 +1,449 @@
+package dev.amautomix.diagnostics;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+import java.util.Set;
+
+/** Host verification for the macOS 27.2.1 (26B131) dual-core catalog, planner,
+ *  DSP graph (AUDelay / AURemixFX / AUReverb / Filters), and 3-way settings model. */
+public final class Core27Check {
+    public static void main(String[] args) {
+        if (args.length > 0 && args[0] != null && !args[0].isEmpty()) {
+            System.load(args[0]);
+        }
+        verifyCatalog27();
+        verifyLastSectionGrid();
+        verifyApplePhraseSectionSnapping();
+        verifySelectorAndScoring27();
+        verifyGenreTablesAndDjb2();
+        verifyFrozenDspRecipeAndGain();
+        verifyDsp27Nodes();
+        verifyDsp27ResetAndRepeater();
+        verifySettingsModes();
+        if (args.length > 0) {
+            verifyEndToEndPlanBeatMatched();
+        }
+        System.out.println("PASS: macOS 27.2.1 catalog, planner, frozen recipe and gain ownership, DSP reset and repeater, and settings");
+    }
+
+    private static void verifyCatalog27() {
+        var styles = TahoeStyleCatalog27.allStyles();
+        if (styles.size() != 24) {
+            throw new AssertionError("Expected 24 styles in transition_styles_27.json, got " + styles.size());
+        }
+        int[] required = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 33, 44};
+        for (int id : required) {
+            if (!styles.containsKey(id)) {
+                throw new AssertionError("Missing 27.2.1 style id=" + id);
+            }
+        }
+        // 27.2.1 (26B131) updated Style 17 Dance - Repeater from 18 bars (26A428) to 16 bars.
+        var s17 = TahoeStyleCatalog27.byId(17);
+        if (s17.durationBars() == null || s17.durationBars() != 16) {
+            throw new AssertionError("Expected 27.2.1 style 17 duration=16, got " + s17.durationBars());
+        }
+        if (!s17.usesInstruction(true, "REMIX_FX")) {
+            throw new AssertionError("Style 17 must use REMIX_FX on outgoing lane");
+        }
+        var s15 = TahoeStyleCatalog27.byId(15);
+        if (!s15.usesInstruction(true, "AUX_DELAY")) {
+            throw new AssertionError("Style 15 must use AUX_DELAY on outgoing lane");
+        }
+        // Verify dynamic parameter resolution (bpm / beat_length / dynamic_beat_length).
+        var ramps15 = TahoeStyleCatalog27.resolveLaneRamps(s15, true, 100.0, 108.0, 120.0, 0.5);
+        double delaySec = TahoeStyleCatalog27.evaluateParameter(ramps15, "fx_delay_delay_time", 105.0, -1.0);
+        if (Math.abs(delaySec - 0.5) > 1e-6) {
+            throw new AssertionError("Expected resolved delay time 0.5s, got " + delaySec);
+        }
+    }
+
+    private static void verifyLastSectionGrid() {
+        // Synthetic track on phase 2 (sections at bar 2, 10, 90, 98).
+        var events = new ArrayList<TahoeFlexEvent>();
+        for (int bar = 0; bar <= 100; bar++) {
+            double barSec = 0.94 + bar * 1.875;
+            int scale = (bar == 2 || bar == 10 || bar == 90 || bar == 98) ? 3 : 1;
+            events.add(new TahoeFlexEvent(barSec, scale, 0.9));
+            for (int beat = 1; beat < 4; beat++) {
+                events.add(new TahoeFlexEvent(barSec + beat * (1.875 / 4.0), 0, 0.5));
+            }
+        }
+        var phrase = TahoeFlexEvent.firstPhraseDownbeat(TahoeFlexEvent.downbeats(events));
+        if (phrase == null || phrase.nonShortOrdinal() != 2) {
+            throw new AssertionError("Expected firstPhraseDownbeat at bar 2");
+        }
+        var cands = TahoePlanner27.outgoingCandidatesLastSection(events, 190.313, 16);
+        boolean foundBar98 = false;
+        for (var c : cands) {
+            if (c.lastIndex() == 98) { foundBar98 = true; break; }
+            if ((c.lastIndex() & 3) != 2) {
+                throw new AssertionError("Expected all lastSection candidates on phase 2, got bar " + c.lastIndex());
+            }
+        }
+        if (!foundBar98) {
+            throw new AssertionError("lastSection outgoing grid must include bar 98");
+        }
+    }
+
+    private static void verifyApplePhraseSectionSnapping() {
+        // Real Harumeku (1685653199) raw scale=3 bars: [0, 9, 19, 27, 35, 43, 51, 60, 68, 76, 84, 91]
+        // Expected Apple snapped sections: [3, 11, 19, 27, 35, 43, 51, 59, 67, 75, 83, 91]
+        var rawSecBars = Set.of(0, 9, 19, 27, 35, 43, 51, 60, 68, 76, 84, 91);
+        var events = new ArrayList<TahoeFlexEvent>();
+        for (int bar = 0; bar <= 92; bar++) {
+            double barSec = bar == 0 ? 0.48 : 0.50 + bar * 2.0;
+            int scale = rawSecBars.contains(bar) ? 3 : 1;
+            events.add(new TahoeFlexEvent(barSec, scale, 0.9));
+            for (int beat = 1; beat < 4; beat++) {
+                events.add(new TahoeFlexEvent(barSec + beat * 0.5, 0, 0.5));
+            }
+        }
+        var dbs = TahoeFlexEvent.downbeats(events);
+        var snapped = new ArrayList<Integer>();
+        for (var db : dbs) {
+            if (db.sectionBoundary()) snapped.add(db.nonShortOrdinal());
+        }
+        var expected = List.of(3, 11, 19, 27, 35, 43, 51, 59, 67, 75, 83, 91);
+        if (!snapped.equals(expected)) {
+            throw new AssertionError("Harumeku snapped sections mismatch: expected=" + expected + " actual=" + snapped);
+        }
+        // First surviving incoming end downbeat (>= 16? bar 3 < 16 discarded -> bar 11 at 22.5s!)
+        var inCands = TahoePlanner27.incomingCandidates(events, 185.5, 16, 16);
+        if (inCands.isEmpty() || inCands.get(0).lastIndex() != 11) {
+            throw new AssertionError("Expected Harumeku first incoming end at bar 11 (22.5s), got " + inCands);
+        }
+    }
+
+    private static void verifySelectorAndScoring27() {
+        // Multiplicative score + 0.001 * endpointDiff (26B131 sub_2B5EA7EC0)
+        double s9 = TahoePlanner27.combineScore(50.0, false, 1.0394692, 165.94);
+        if (Math.abs(s9 - 52.139400) > 1e-4) {
+            throw new AssertionError("Expected S9 score ~52.139400, got " + s9);
+        }
+        double s8 = TahoePlanner27.combineScore(20.0, false, 1.0394692, 165.94);
+        if (Math.abs(s8 - 20.955324) > 1e-4) {
+            throw new AssertionError("Expected S8 score ~20.955324, got " + s8);
+        }
+        // Verify Apple 25G83/26B131 ease-in-0.5 / ease-out-0.5 curves (0x27ed156d4 / 0x27ed156dc)
+        if (Math.abs(TahoeStyleCatalog27.Curve.EASE_OUT_05.apply(0.25) - 0.5) > 1e-9) {
+            throw new AssertionError("EASE_OUT_05(0.25) must equal sqrt(0.25)=0.5");
+        }
+        if (Math.abs(TahoeStyleCatalog27.Curve.EASE_IN_05.apply(0.75) - 0.5) > 1e-9) {
+            throw new AssertionError("EASE_IN_05(0.75) must equal 1-sqrt(0.25)=0.5");
+        }
+        // Deterministic integer-millipoint weighted selector with 26B131 0x2b5efb8e0 DJB2(outMs+inMs)
+        // Verified 6/6 against real macOS 27 smart_40m.log!
+        var r8 = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_FILTERED, 8, 20.955324, null, List.of(), List.of());
+        var r9 = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_FILTERED, 9, 52.139400, null, List.of(), List.of());
+        if (TahoePlanner27.selectWeighted(TahoePlanner27.pairSelectorSeed(190.313, 185.500), List.of(r8, r9)).styleId() != 8) {
+            throw new AssertionError("Skydive->Harumeku (190313+185500) must deterministically pick Style 8");
+        }
+        var fc15 = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_HIPHOP, 15, 64.772853, null, List.of(), List.of());
+        var fc18 = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_HIPHOP, 18, 64.772443, null, List.of(), List.of());
+        var fc12 = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_FILTERED, 12, 19.265715, null, List.of(), List.of());
+        long fcSeed = TahoePlanner27.pairSelectorSeed(173.948, 246.587);
+        if (TahoePlanner27.selectWeighted(fcSeed, List.of(fc15, fc18, fc12)).styleId() != 12) {
+            throw new AssertionError("First Class->Glamorous full pool must deterministically pick Style 12");
+        }
+        if (TahoePlanner27.selectWeighted(fcSeed, List.of(fc15, fc18)).styleId() != 18) {
+            throw new AssertionError("First Class->Glamorous post-seek pool must deterministically pick Style 18");
+        }
+        var st16 = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_POP, 16, 94.484258, null, List.of(), List.of());
+        var st20 = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_POP, 20, 94.481738, null, List.of(), List.of());
+        if (TahoePlanner27.selectWeighted(TahoePlanner27.pairSelectorSeed(231.000, 231.000), List.of(st16, st20)).styleId() != 20) {
+            throw new AssertionError("Style TV->Style must deterministically pick Style 20");
+        }
+        var cs20 = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_POP, 20, 59.448935, null, List.of(), List.of());
+        var cs16 = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_POP, 16, 59.440785, null, List.of(), List.of());
+        if (TahoePlanner27.selectWeighted(TahoePlanner27.pairSelectorSeed(178.426, 233.713), List.of(cs20, cs16)).styleId() != 20) {
+            throw new AssertionError("Cruel Summer->Shape of You must deterministically pick Style 20");
+        }
+        // Style 12 oneToTwo (relationship 0): 16-bar outgoing -> 32-bar incoming
+        var followEvents = new ArrayList<TahoeFlexEvent>();
+        for (int bar = 0; bar <= 64; bar++) {
+            followEvents.add(new TahoeFlexEvent(0.24 + bar * 1.411875, bar % 8 == 0 ? 3 : 1, 0.9));
+        }
+        var followDbs = TahoeFlexEvent.downbeats(followEvents);
+        var out16 = new TahoeDuration.Candidate(0, 136.99, 64, 64, 170.97, 80);
+        var in16 = new TahoeDuration.Candidate(0, 0.24, 0, 16, 22.83, 16);
+        var s12In = TahoePlanner27.styleTwelveIncoming(out16, in16, 0, followDbs);
+        if (s12In == null || (s12In.lastIndex() - s12In.firstIndex()) != 32) {
+            throw new AssertionError("Expected 32-bar Style 12 incoming under oneToTwo, got " + s12In);
+        }
+    }
+
+    private static void verifyGenreTablesAndDjb2() {
+        if (TahoePlanner27.FILTERED_ALLOWED.size() != 52 || TahoePlanner27.FILTERED_DENIED.size() != 89) {
+            throw new AssertionError("Unexpected 26B131 filtered genre table sizes");
+        }
+        if (!TahoePlanner27.matchesAllowedDenied(Set.of(17), Set.of(17), TahoePlanner27.DANCE_ALLOWED, null)) {
+            throw new AssertionError("Dance genre 17 must match DANCE_ALLOWED");
+        }
+        if (!TahoePlanner27.matchesAllowedDenied(Set.of(18), Set.of(15), TahoePlanner27.HIPHOP_ALLOWED, null)) {
+            throw new AssertionError("HipHop/R&B genres 18/15 must match HIPHOP_ALLOWED");
+        }
+        if (!TahoePlanner27.matchesAllowedDenied(Set.of(14), Set.of(14), TahoePlanner27.POP_ALLOWED, null)) {
+            throw new AssertionError("Pop genre 14 must match POP_ALLOWED");
+        }
+        if (TahoePlanner27.matchesAllowedDenied(Set.of(5), Set.of(14),
+                TahoePlanner27.FILTERED_ALLOWED, TahoePlanner27.FILTERED_DENIED)) {
+            throw new AssertionError("Classical genre 5 must be denied by FILTERED_DENIED");
+        }
+        long h1 = TahoePlanner27.djb2Hash("1713393675:1685653199");
+        long h2 = TahoePlanner27.djb2Hash("1713393675:1685653199");
+        if (h1 != h2 || h1 == 5381L) {
+            throw new AssertionError("DJB2 hash must be deterministic and non-trivial");
+        }
+    }
+
+    private static void verifyFrozenDspRecipeAndGain() {
+        var first = frozenStyle18(1, 2, 100.0, 10.0);
+        var second = frozenStyle18(3, 4, 150.0, 20.0);
+        var style = TahoeStyleCatalog27.byId(18);
+        if (!first.dspRecipe27().ramps(0).equals(TahoeStyleCatalog27.resolveLaneRamps(
+                    style, true, 100.0, 108.0, 120.0, 0.5))
+                || !first.dspRecipe27().ramps(1).equals(TahoeStyleCatalog27.resolveLaneRamps(
+                    style, false, 10.0, 18.0, 120.0, 0.5))
+                || first.dspRecipe27().ramps(0).equals(second.dspRecipe27().ramps(0))
+                || first.dspRecipe27().ramps(1).equals(second.dspRecipe27().ramps(1))) {
+            throw new AssertionError("Same-style transitions must retain their own resolved lane ramps");
+        }
+        for (var plan : List.of(first, second)) {
+            for (int lane = 0; lane < 2; lane++) {
+                if (TahoeNativeWindowBridge.gain(plan, lane, 0.5, false, true) != 1f
+                        || TahoeNativeWindowBridge.gain(plan, lane, 0.5, false, false) != 0.5f) {
+                    throw new AssertionError("An armed Core 27 lane must take over its own host gain");
+                }
+            }
+        }
+        var legacy = new TahoeTransitionPlan(first.algorithm(), 8, first.lead(), first.follow(),
+                first.regions(), first.endpoints(), List.of(), List.of(), first.gains(),
+                List.of(), List.of(), null, null, first.pivot(), first.offset());
+        if (TahoeNativeWindowBridge.gain(legacy, 1, 0.5, false, true) != 0.5f) {
+            throw new AssertionError("A plan without a Core 27 recipe must keep legacy host gain");
+        }
+    }
+
+    private static TahoeTransitionPlan frozenStyle18(int lead, int follow, double outStart, double inStart) {
+        var style = TahoeStyleCatalog27.byId(18);
+        var outRamps = new ArrayList<>(TahoeStyleCatalog27.resolveLaneRamps(
+                style, true, outStart, outStart + 8, 120.0, 0.5));
+        var inRamps = TahoeStyleCatalog27.resolveLaneRamps(style, false, inStart, inStart + 8, 120.0, 0.5);
+        var outgoing = new TahoeDuration.ScheduleLane(List.of(
+                new TahoeDuration.ScheduleStep(outStart, outStart + 8, 0, 8, 0, 8)));
+        var incoming = new TahoeDuration.ScheduleLane(List.of(
+                new TahoeDuration.ScheduleStep(inStart, inStart + 8, 0, 8, 0, 8)));
+        var gains = List.of(
+                new TahoeDuration.StyleEightGain(0, List.of(new TahoeDuration.GainRamp(0, 1, 1f, 0f))),
+                new TahoeDuration.StyleEightGain(1, List.of(new TahoeDuration.GainRamp(0, 1, 0f, 1f))));
+        var beat = new TahoeBeatMatchedPlan(18, lead, follow, Math.round(outStart * 1_000_000),
+                Math.round(inStart * 1_000_000), Math.round((inStart + 8) * 1_000_000),
+                outgoing, incoming, gains, List.of());
+        var plan = TahoeTransitionPlan.beat(beat, null, null, new TahoeTransitionPlan.DspRecipe27(outRamps, inRamps));
+        outRamps.clear();
+        return plan;
+    }
+
+    private static void verifyDsp27Nodes() {
+        int sr = 48000;
+        int frames = 4096;
+        for (int styleId : new int[]{15, 16, 17, 18, 19, 20}) {
+            var def = TahoeStyleCatalog27.byId(styleId);
+            var ramps = TahoeStyleCatalog27.resolveLaneRamps(def, true, 10.0, 26.0, 128.0, 60.0 / 128.0);
+            var dsp = new TahoeDsp27(sr, ramps);
+            float[] pcm = new float[frames * 2];
+            double energy = 0.0;
+            for (int block = 0; block < 8; block++) {
+                double songSec = 10.0 + block * 2.0;
+                for (int i = 0; i < frames; i++) {
+                    float s = (float) (0.35 * Math.sin(2.0 * Math.PI * 440.0 * i / sr));
+                    pcm[i * 2] = s;
+                    pcm[i * 2 + 1] = s;
+                }
+                dsp.processStereo(pcm, 0, frames, songSec, 1.0);
+                for (float v : pcm) {
+                    if (!Float.isFinite(v) || Math.abs(v) > 8.0f) {
+                        throw new AssertionError("Unstable DSP27 sample for style " + styleId + ": " + v);
+                    }
+                    energy += v * v;
+                }
+            }
+            if (energy <= 0.0) {
+                throw new AssertionError("DSP27 produced silence for style " + styleId);
+            }
+        }
+    }
+
+    private static void verifyDsp27ResetAndRepeater() {
+        int sampleRate = 8000;
+        var linear = TahoeStyleCatalog27.Curve.LINEAR;
+        var delay = new TahoeDsp27(sampleRate, List.of(new TahoeStyleCatalog27.ResolvedRamp(
+                "AUX_DELAY", "fx_delay_delay_time", 0, 0, 0.01, 0.01, linear)));
+        float[] impulse = {1f, -0.5f};
+        delay.processStereo(impulse.clone(), 0, 1, 0.0, 1.0);
+        float[] echo = new float[256 * 2];
+        delay.processStereo(echo, 0, 256, 0.1, 1.0);
+        if (echo[79 * 2] <= 0f || echo[79 * 2 + 1] >= 0f) {
+            throw new AssertionError("Delay fixture must produce a stereo echo before reset");
+        }
+        delay.processStereo(impulse.clone(), 0, 1, 0.2, 1.0);
+        delay.reset();
+        Arrays.fill(echo, 0f);
+        delay.processStereo(echo, 0, 256, 0.3, 1.0);
+        requireSilence(echo, "Delay must discard buffered audio on reset");
+
+        // At 120 BPM, rate 6 captures 1/16 of a beat (250 frames at 8 kHz).
+        int loopFrames = 250;
+        var repeater = new TahoeDsp27(sampleRate, List.of(
+                new TahoeStyleCatalog27.ResolvedRamp("REMIX_FX", "remixfx_repeater_on", 1, 1, 0, 1, linear),
+                new TahoeStyleCatalog27.ResolvedRamp("REMIX_FX", "remixfx_repeater_rate", 0, 0, 6, 6, linear)));
+        float[] capture = new float[loopFrames * 2];
+        for (int frame = 0; frame < loopFrames; frame++) {
+            capture[frame * 2] = 0.25f + frame * 0.001f;
+            capture[frame * 2 + 1] = -capture[frame * 2];
+        }
+        repeater.processStereo(capture, 0, loopFrames, 0.0, 1.0);
+        // Repeat longer than the full capture ring while feeding different live samples.
+        int playbackFrames = sampleRate * 3;
+        float[] playback = new float[playbackFrames * 2];
+        Arrays.fill(playback, 0.9f);
+        repeater.processStereo(playback, 0, playbackFrames, 1.0, 1.0);
+        if (playback[0] != capture[0] || playback[1] != capture[1]) {
+            throw new AssertionError("Repeater fixture must start with the captured stereo loop");
+        }
+        for (int i = loopFrames * 2; i < playback.length; i++) {
+            if (playback[i] != playback[i % (loopFrames * 2)]) {
+                throw new AssertionError("Live input changed the captured repeater loop at sample " + i);
+            }
+        }
+        repeater.reset();
+        float[] afterReset = new float[loopFrames * 2];
+        repeater.processStereo(afterReset, 0, loopFrames, 1.0, 1.0);
+        requireSilence(afterReset, "Repeater must discard its captured loop on reset");
+    }
+
+    private static void requireSilence(float[] pcm, String message) {
+        for (float sample : pcm) {
+            if (sample != 0f) throw new AssertionError(message);
+        }
+    }
+
+    private static void verifySettingsModes() {
+        var s27 = new ModuleSettings.Snapshot(true, false, true, 0, 96000, "auto", "soxr", "hardware", ModuleSettings.MODE_27, 2000L);
+        if (!s27.isCore27() || !s27.autoMix() || !s27.hqResampleLocked() || !s27.hqResample()) {
+            throw new AssertionError("Core 27 + Exclusive must lock HQ Resample ON");
+        }
+        var parsed27 = ModuleSettings.parse(ModuleSettings.serialize(s27));
+        if (parsed27 == null || !parsed27.isCore27() || parsed27.updatedAt() != 2000L) {
+            throw new AssertionError("Round-trip serialization lost autoMixMode=27 or updatedAt");
+        }
+        var older26 = new ModuleSettings.Snapshot(true, false, false, 0, 96000, "auto", "soxr", "hardware", ModuleSettings.MODE_26, 1000L);
+        var picked = ModuleSettings.pickNewest(older26, parsed27);
+        if (picked == null || !picked.isCore27()) {
+            throw new AssertionError("pickNewest must prefer newer Core 27 snapshot over older Core 26");
+        }
+        var sNative = new ModuleSettings.Snapshot(true, false, true, 0, 96000, "auto", "soxr", "hardware", ModuleSettings.MODE_NATIVE);
+        if (!sNative.isNative() || sNative.autoMix() || sNative.hqResampleLocked()) {
+            throw new AssertionError("Native mode must disable AutoMix and unlock HQ Resample");
+        }
+        // 3-case Target Sample Rate resolution:
+        // 1) Exclusive + AutoMix -> default 48000 Hz
+        var sExclAm = new ModuleSettings.Snapshot(true, true, true, 0, 0, "auto", "soxr", "hardware", ModuleSettings.MODE_27);
+        if (sExclAm.resolveHqTargetRate(48000) != 48000 || sExclAm.resolveHqTargetRate(96000) != 48000) {
+            throw new AssertionError("Exclusive + AutoMix default rate must be 48000");
+        }
+        // 2) Exclusive + Native (no AutoMix) -> default 96000 Hz
+        var sExclNative = new ModuleSettings.Snapshot(true, false, true, 0, 0, "auto", "soxr", "hardware", ModuleSettings.MODE_NATIVE);
+        if (sExclNative.resolveHqTargetRate(48000) != 96000) {
+            throw new AssertionError("Exclusive-only default rate must be 96000");
+        }
+        // 3) Non-exclusive -> follow system mix rate
+        var sNonExcl = new ModuleSettings.Snapshot(true, true, false, 0, 0, "auto", "soxr", "hardware", ModuleSettings.MODE_27);
+        if (sNonExcl.resolveHqTargetRate(44100) != 44100 || sNonExcl.resolveHqTargetRate(48000) != 48000) {
+            throw new AssertionError("Non-exclusive auto rate must follow system mix rate");
+        }
+        // 26B131 incomingCandidatesLastSection: keeps section boundaries with downbeatIndex in [1..10]
+        var glamSynth = synthTrack(130, 131.0, new int[]{0, 8, 16, 24});
+        var glamLastSec = TahoePlanner27.incomingCandidatesLastSection(glamSynth, 246.587, 4);
+        if (glamLastSec.isEmpty() || glamLastSec.get(0).lastIndex() != 8) {
+            throw new AssertionError("incomingCandidatesLastSection must keep bar 8 (downbeatIndex in 1..10), got " + glamLastSec);
+        }
+    }
+
+    private static List<TahoeFlexEvent> synthTrack(int bars, double bpm, int[] sectionBars) {
+        double barSec = 240.0 / bpm;
+        double beatSec = 60.0 / bpm;
+        var out = new ArrayList<TahoeFlexEvent>();
+        for (int b = 0; b <= bars; b++) {
+            boolean sec = false;
+            for (int sb : sectionBars) if (sb == b) { sec = true; break; }
+            double t = 0.5 + b * barSec;
+            out.add(new TahoeFlexEvent(t, sec ? 3 : 1, 0.9));
+            if (b < bars) {
+                for (int k = 1; k < 4; k++) {
+                    out.add(new TahoeFlexEvent(t + k * beatSec, 0, 0.5));
+                }
+            }
+        }
+        return out;
+    }
+
+    private static void verifyEndToEndPlanBeatMatched() {
+        // Case 1: Skydive (128 BPM, Dance [17,34]) -> Harumeku (120 BPM, Electronic [7,34])
+        int skydiveTag = TahoeDuration.pairTempoRelationship(128.0, 120.0) & 0xFF;
+        int skydiveMult = TahoeDuration.meanTempoMultiplier(128.0, 120.0);
+        if (skydiveTag > 251 || skydiveMult != 1) {
+            throw new AssertionError("Expected Skydive->Harumeku compatible (tag<=251, mult=1), got tag="
+                    + skydiveTag + " mult=" + skydiveMult);
+        }
+        var skydiveEvents = synthTrack(100, 128.0, new int[]{0, 8, 90, 98});
+        var harumekuEvents = synthTrack(92, 120.0, new int[]{0, 9, 19, 35});
+        var outCands = TahoePlanner27.outgoingCandidatesLastSection(skydiveEvents, 190.313, 16);
+        var inCands = TahoePlanner27.incomingCandidates(harumekuEvents, 185.5, 9, 16);
+        if (outCands.isEmpty() || inCands.isEmpty()) {
+            throw new AssertionError("Expected non-empty candidates for Skydive->Harumeku");
+        }
+        var prepared1 = TahoeDuration.prepareBeatPairFromStructure(
+                outCands.get(outCands.size() - 1), inCands.get(0), skydiveMult, 8, skydiveEvents, harumekuEvents);
+        if (prepared1 == null) {
+            throw new AssertionError("prepareBeatPairFromStructure failed for Skydive->Harumeku");
+        }
+        long bars1 = TahoeDuration.matchedBarCount(prepared1.outgoing(), prepared1.incoming(),
+                skydiveMult, skydiveEvents, harumekuEvents);
+        if (bars1 < 8) {
+            throw new AssertionError("Expected >=8 matched bars for Skydive->Harumeku, got " + bars1);
+        }
+
+        // Case 2: First Class (107 BPM, Hip-Hop [18,34]) -> Glamorous (131 BPM, Hip-Hop [18,34])
+        int hiphopTag = TahoeDuration.tempoCompatibilityRelationship(107.0, 131.0, 1) & 0xFF;
+        if (hiphopTag > 251) {
+            throw new AssertionError("Expected First Class->Glamorous compatible under expanded Hip-Hop tempo tolerance, got " + hiphopTag);
+        }
+        var fcEvents = synthTrack(76, 107.0, new int[]{0, 8, 64, 72});
+        var glamEvents = synthTrack(130, 131.0, new int[]{0, 12, 24, 40});
+        var fcOut = TahoePlanner27.outgoingCandidatesLastSection(fcEvents, 173.948, 16);
+        var glamIn = TahoePlanner27.incomingCandidates(glamEvents, 246.587, 9, 16);
+        var prepared2 = TahoeDuration.prepareBeatPairFromStructure(
+                fcOut.get(fcOut.size() - 1), glamIn.get(0), 1, 4, fcEvents, glamEvents);
+        if (prepared2 == null) {
+            throw new AssertionError("prepareBeatPairFromStructure failed for 4-bar Hip-Hop First Class->Glamorous");
+        }
+        // Verify Core 27 styles 15..20 pass TahoeStyleCatalog.containsAny without throwing
+        for (int styleId : new int[]{15, 16, 17, 18, 19, 20}) {
+            if (!TahoeStyleCatalog.containsAny(TahoePolicySelector.Algorithm.BEAT_MATCHED, styleId)) {
+                throw new AssertionError("TahoeStyleCatalog.containsAny must accept Core 27 style " + styleId);
+            }
+            if (TahoeStyleCatalog.contains(TahoePolicySelector.Algorithm.BEAT_MATCHED, styleId)) {
+                throw new AssertionError("Frozen 26 TahoeStyleCatalog.contains must NOT include Core 27 style " + styleId);
+            }
+        }
+
+        // Case 3: Harumeku (120 BPM) -> Cruel Summer (85 BPM) MUST be rejected (incompatible tempo > 251)
+        int badTight = TahoeDuration.pairTempoRelationship(120.0, 85.0) & 0xFF;
+        int badExp = TahoeDuration.tempoCompatibilityRelationship(120.0, 85.0, 1) & 0xFF;
+        if (badTight <= 251 || badExp <= 251) {
+            throw new AssertionError("Expected 120->85 BPM incompatible (>251), got tight=" + badTight + " exp=" + badExp);
+        }
+    }
+}

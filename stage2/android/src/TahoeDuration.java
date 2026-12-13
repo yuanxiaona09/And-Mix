@@ -403,6 +403,25 @@ final class TahoeDuration {
             return step.transitionStart() + fraction * (step.transitionEnd() - step.transitionStart());
         }
 
+        double songTimeAtTransitionTime(double transitionSeconds) {
+            var end = schedule.get(steps() - 1);
+            if (transitionSeconds <= transitionStart()) return songStart();
+            if (transitionSeconds >= end.transitionEnd()) return songEnd();
+            if (Double.isNaN(transitionSeconds)) return Double.NaN;
+            int first = 0;
+            int last = steps() - 1;
+            while (first < last) {
+                int mid = (first + last) >>> 1;
+                if (schedule.get(mid).transitionEnd() <= transitionSeconds) first = mid + 1;
+                else last = mid;
+            }
+            var step = schedule.get(first);
+            if (transitionSeconds <= step.transitionStart()) return step.songStart();
+            double fraction = (transitionSeconds - step.transitionStart())
+                    / (step.transitionEnd() - step.transitionStart());
+            return step.songStart() + fraction * (step.songEnd() - step.songStart());
+        }
+
         ScheduleStep atOutputFrame(int frame, double firstTransition, int sampleRate) {
             int first = 0;
             int last = steps();
