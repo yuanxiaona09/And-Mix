@@ -22,6 +22,7 @@ public final class Core27Check {
         verifyFrozenDspRecipeAndGain();
         verifyDsp27Nodes();
         verifyDsp27Routing();
+        verifyRemixFilterType2AndTapeDelayDamping();
         verifyDsp27ResetAndRepeater();
         verifyRepeaterMix();
         verifyDsp27BeatClock();
@@ -404,8 +405,8 @@ public final class Core27Check {
         float[] pcm = new float[2 * 1501];
         pcm[0] = 1;
         echo.processStereo(pcm, 0, 1501, 10, 2);
-        if (pcm[2 * 1499] != 0 || pcm[2 * 1500] != 1f) {
-            throw new AssertionError("Default TapeDelay tap must occupy 0.375 beats (1500 rendered frames)");
+        if (pcm[2 * 1499] != 0 || Math.abs(pcm[2 * 1500] - 1.4142135f) > 1e-4f) {
+            throw new AssertionError("Default TapeDelay tap must occupy 0.375 beats (1500 rendered frames) with sqrt(2) scaling");
         }
 
         var repeatOn = new TahoeStyleCatalog27.ResolvedRamp("REMIX_FX", "remixfx_repeater_on",
@@ -607,6 +608,50 @@ public final class Core27Check {
             outputEnergy += sample * sample;
         }
         return Math.sqrt(outputEnergy / inputEnergy);
+    }
+
+    private static void verifyRemixFilterType2AndTapeDelayDamping() {
+        int sampleRate = 48000;
+        var lowRegion = List.of(
+                remixConstant("filter_a_on", 1),
+                remixConstant("filter_a_type", 2),
+                remixConstant("filter_a_cutoff", 200));
+        if (toneGain(sampleRate, 6000, lowRegion) >= 0.25) {
+            throw new AssertionError("Filter type 2 below 632 Hz must act as low-pass");
+        }
+        var highRegion = List.of(
+                remixConstant("filter_a_on", 1),
+                remixConstant("filter_a_type", 2),
+                remixConstant("filter_a_cutoff", 5000));
+        if (toneGain(sampleRate, 100, highRegion) >= 0.25) {
+            throw new AssertionError("Filter type 2 above 632 Hz must act as high-pass");
+        }
+        var delayRamps = List.of(
+                remixConstant("beats_per_minute", 120),
+                remixConstant("delay_on", 1),
+                remixConstant("delay_rate", 9),
+                remixConstant("delay_feedback", 0.7),
+                remixConstant("delay_level", 0.5));
+        double lowEcho = delayTailEnergy(sampleRate, 400, delayRamps);
+        double highEcho = delayTailEnergy(sampleRate, 14000, delayRamps);
+        if (!(lowEcho > highEcho * 1.8)) {
+            throw new AssertionError("TapeDelay 8 kHz damping must attenuate 14 kHz echo vs 400 Hz: low="
+                    + lowEcho + " high=" + highEcho);
+        }
+    }
+
+    private static double delayTailEnergy(int sampleRate, double freq, List<TahoeStyleCatalog27.ResolvedRamp> ramps) {
+        int frames = sampleRate; // 1.0s
+        var pcm = new float[frames * 2];
+        for (int i = 0; i < sampleRate / 4; i++) {
+            pcm[i * 2] = (float) (0.25 * Math.sin(2 * Math.PI * freq * i / sampleRate));
+        }
+        new TahoeDsp27(sampleRate, ramps).processStereo(pcm, 0, frames, 0, 1);
+        double e = 0;
+        for (int i = sampleRate / 2; i < frames; i++) {
+            e += pcm[i * 2] * pcm[i * 2];
+        }
+        return e;
     }
 
     private static void verifyRepeaterMix() {

@@ -98,6 +98,8 @@ final class TahoeDsp27 {
     private final float[] rxDelayBufL;
     private final float[] rxDelayBufR;
     private int rxDelayWrite = 0;
+    private float rxDelayLpL = 0f;
+    private float rxDelayLpR = 0f;
 
     private final SimpleFdnReverb rxReverb;
 
@@ -202,6 +204,8 @@ final class TahoeDsp27 {
             Arrays.fill(rxDelayBufL, 0f);
             Arrays.fill(rxDelayBufR, 0f);
             rxDelayWrite = 0;
+            rxDelayLpL = 0f;
+            rxDelayLpR = 0f;
         }
         if (rxReverb != null) rxReverb.reset();
     }
@@ -274,25 +278,19 @@ final class TahoeDsp27 {
             rxBpm = clamp(eval("remixfx_beats_per_minute", songSec, 120.0), MIN_REMIX_BPM, 260.0);
             rxFaOn = eval("remixfx_filter_a_on", songSec, 0.0) >= 0.5;
             if (rxFaOn) {
-                double fc = eval("remixfx_filter_a_cutoff", songSec, 20000.0);
-                double res = clamp(eval("remixfx_filter_a_resonance", songSec, 0.0), 0.0, 0.95);
-                boolean isHp = eval("remixfx_filter_a_type", songSec, 0.0) >= 0.5;
-                if ((!isHp && fc < 19500.0) || (isHp && fc > 22.0)) {
-                    rxFilterA.configure(isHp, fc, 0.70710678 / (1.0 - 0.82 * res), sampleRate);
-                } else {
-                    rxFaOn = false;
-                }
+                rxFaOn = configureRemixFilter(
+                        rxFilterA,
+                        eval("remixfx_filter_a_cutoff", songSec, 20000.0),
+                        eval("remixfx_filter_a_resonance", songSec, 0.0),
+                        eval("remixfx_filter_a_type", songSec, 0.0));
             }
             rxFbOn = eval("remixfx_filter_b_on", songSec, 0.0) >= 0.5;
             if (rxFbOn) {
-                double fc = eval("remixfx_filter_b_cutoff", songSec, 20000.0);
-                double res = clamp(eval("remixfx_filter_b_resonance", songSec, 0.0), 0.0, 0.95);
-                boolean isHp = eval("remixfx_filter_b_type", songSec, 0.0) >= 0.5;
-                if ((!isHp && fc < 19500.0) || (isHp && fc > 22.0)) {
-                    rxFilterB.configure(isHp, fc, 0.70710678 / (1.0 - 0.82 * res), sampleRate);
-                } else {
-                    rxFbOn = false;
-                }
+                rxFbOn = configureRemixFilter(
+                        rxFilterB,
+                        eval("remixfx_filter_b_cutoff", songSec, 20000.0),
+                        eval("remixfx_filter_b_resonance", songSec, 0.0),
+                        eval("remixfx_filter_b_type", songSec, 0.0));
             }
             double rxRepMix = clamp(eval("remixfx_repeater_mix", songSec, 1.0), 0.0, 1.0);
             double mixAngle = rxRepMix * (Math.PI / 2.0);
@@ -370,6 +368,7 @@ final class TahoeDsp27 {
 
         boolean hasRepeater = !repeaterControls.isEmpty();
 
+        float rxDelayLpAlpha = (float) (1.0 - Math.exp(-TWO_PI * Math.min(8000.0, sampleRate * 0.45) / sampleRate));
         for (int i = 0; i < frames; i++) {
             float l = pcm[base + i * 2] * playerGain;
             float r = pcm[base + i * 2 + 1] * playerGain;
@@ -455,17 +454,20 @@ final class TahoeDsp27 {
                 if (gaterPhase >= TWO_PI) gaterPhase -= TWO_PI;
                 flangerPhase += flangerInc;
                 if (flangerPhase >= TWO_PI) flangerPhase -= TWO_PI;
-                // Remix Delay
+                // Remix Delay (26B131 TapeDelay 0x2ad62c3b8: 8 kHz 1-pole LP damping, sqrt(2) wet scaling)
                 if (rxDelayOn && rxDelayLevel > 0.001f && rxDelayBufL != null) {
                     int rIdx = (rxDelayWrite - rxDelaySamples + rxDelayBufL.length) % rxDelayBufL.length;
                     float dl = rxDelayBufL[rIdx];
                     float dr = rxDelayBufR[rIdx];
-                    rxDelayBufL[rxDelayWrite] = clampAudio(l + dl * rxDelayFb);
-                    rxDelayBufR[rxDelayWrite] = clampAudio(r + dr * rxDelayFb);
+                    rxDelayLpL += (dl - rxDelayLpL) * rxDelayLpAlpha;
+                    rxDelayLpR += (dr - rxDelayLpR) * rxDelayLpAlpha;
+                    rxDelayBufL[rxDelayWrite] = clampAudio(l + rxDelayLpL * rxDelayFb);
+                    rxDelayBufR[rxDelayWrite] = clampAudio(r + rxDelayLpR * rxDelayFb);
                     rxDelayWrite++;
                     if (rxDelayWrite >= rxDelayBufL.length) rxDelayWrite = 0;
-                    l += dl * rxDelayLevel;
-                    r += dr * rxDelayLevel;
+                    float delayGain = rxDelayLevel * 1.4142135f;
+                    l = clampAudio(l + dl * delayGain);
+                    r = clampAudio(r + dr * delayGain);
                 }
                 // Remix Reverb
                 if (rxRevOn && rxReverb != null) {
@@ -603,6 +605,32 @@ final class TahoeDsp27 {
 
     static double tapeDelayBeats(int index) {
         return 4.0 / TAPE_DELAY_DIVISORS[index];
+    }
+
+    /** 26B131 AURemixFX Filter A/B (0x2ad623e70–0x2ad623f44): type 0=LP, 1=HP, 2=combined DJ LP/HP. */
+    private boolean configureRemixFilter(Biquad filter, double fc, double resonance, double rawType) {
+        int type = (int) clamp(rawType, 0.0, 2.0);
+        double res = clamp(resonance, 0.0, 0.95);
+        double norm = fc < 20.0 ? 0.0 : Math.log10(Math.min(fc, 20000.0) / 20.0) / 3.0;
+        boolean isHp;
+        double effFc;
+        if (type == 2) {
+            if (norm < 0.5) {
+                isHp = false;
+                effFc = 20.0 * Math.pow(10.0, 3.0 * (2.0 * norm));
+            } else {
+                isHp = true;
+                effFc = 20.0 * Math.pow(10.0, 3.0 * (2.0 * norm - 1.0));
+            }
+        } else {
+            isHp = (type == 1);
+            effFc = fc;
+        }
+        if ((!isHp && effFc < 19500.0) || (isHp && effFc > 22.0)) {
+            filter.configure(isHp, effFc, 0.70710678 / (1.0 - 0.82 * res), sampleRate);
+            return true;
+        }
+        return false;
     }
 
     private static double resonanceQ(double resonanceDb) {
