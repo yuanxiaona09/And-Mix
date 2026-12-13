@@ -16,15 +16,18 @@ public final class Core27Check {
         verifyLastSectionGrid();
         verifyApplePhraseSectionSnapping();
         verifySelectorAndScoring27();
+        verifyPartialRateSchedules();
+        verifyScheduleBeforeDraw();
         verifyGenreTablesAndDjb2();
         verifyFrozenDspRecipeAndGain();
         verifyDsp27Nodes();
         verifyDsp27ResetAndRepeater();
+        verifyDsp27BeatClock();
         verifySettingsModes();
         if (args.length > 0) {
             verifyEndToEndPlanBeatMatched();
         }
-        System.out.println("PASS: macOS 27.2.1 catalog, planner, frozen recipe and gain ownership, DSP reset and repeater, and settings");
+        System.out.println("PASS: Core 27 partial rate windows, unequal bars, schedule-before-draw, frozen gain ownership, DSP beat clock, and settings");
     }
 
     private static void verifyCatalog27() {
@@ -134,14 +137,17 @@ public final class Core27Check {
         }
         // Deterministic integer-millipoint weighted selector with 26B131 0x2b5efb8e0 DJB2(outMs+inMs)
         // Verified 6/6 against real macOS 27 smart_40m.log!
-        var r8 = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_FILTERED, 8, 20.955324, null, List.of(), List.of());
-        var r9 = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_FILTERED, 9, 52.139400, null, List.of(), List.of());
+        var fixtureLane = new TahoeDuration.ScheduleLane(List.of(
+                new TahoeDuration.ScheduleStep(0, 1, 0, 1, 0, 1)));
+        var fixtureSchedule = new TahoeDuration.ScheduleProbe(0, fixtureLane, fixtureLane);
+        var r8 = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_FILTERED, 8, 20.955324, null, List.of(), List.of(), fixtureSchedule);
+        var r9 = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_FILTERED, 9, 52.139400, null, List.of(), List.of(), fixtureSchedule);
         if (TahoePlanner27.selectWeighted(TahoePlanner27.pairSelectorSeed(190.313, 185.500), List.of(r8, r9)).styleId() != 8) {
             throw new AssertionError("Skydive->Harumeku (190313+185500) must deterministically pick Style 8");
         }
-        var fc15 = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_HIPHOP, 15, 64.772853, null, List.of(), List.of());
-        var fc18 = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_HIPHOP, 18, 64.772443, null, List.of(), List.of());
-        var fc12 = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_FILTERED, 12, 19.265715, null, List.of(), List.of());
+        var fc15 = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_HIPHOP, 15, 64.772853, null, List.of(), List.of(), fixtureSchedule);
+        var fc18 = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_HIPHOP, 18, 64.772443, null, List.of(), List.of(), fixtureSchedule);
+        var fc12 = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_FILTERED, 12, 19.265715, null, List.of(), List.of(), fixtureSchedule);
         long fcSeed = TahoePlanner27.pairSelectorSeed(173.948, 246.587);
         if (TahoePlanner27.selectWeighted(fcSeed, List.of(fc15, fc18, fc12)).styleId() != 12) {
             throw new AssertionError("First Class->Glamorous full pool must deterministically pick Style 12");
@@ -149,13 +155,13 @@ public final class Core27Check {
         if (TahoePlanner27.selectWeighted(fcSeed, List.of(fc15, fc18)).styleId() != 18) {
             throw new AssertionError("First Class->Glamorous post-seek pool must deterministically pick Style 18");
         }
-        var st16 = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_POP, 16, 94.484258, null, List.of(), List.of());
-        var st20 = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_POP, 20, 94.481738, null, List.of(), List.of());
+        var st16 = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_POP, 16, 94.484258, null, List.of(), List.of(), fixtureSchedule);
+        var st20 = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_POP, 20, 94.481738, null, List.of(), List.of(), fixtureSchedule);
         if (TahoePlanner27.selectWeighted(TahoePlanner27.pairSelectorSeed(231.000, 231.000), List.of(st16, st20)).styleId() != 20) {
             throw new AssertionError("Style TV->Style must deterministically pick Style 20");
         }
-        var cs20 = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_POP, 20, 59.448935, null, List.of(), List.of());
-        var cs16 = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_POP, 16, 59.440785, null, List.of(), List.of());
+        var cs20 = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_POP, 20, 59.448935, null, List.of(), List.of(), fixtureSchedule);
+        var cs16 = new TahoePlanner27.Result(TahoePlanner27.StrategyFamily.BEAT_MATCHED_POP, 16, 59.440785, null, List.of(), List.of(), fixtureSchedule);
         if (TahoePlanner27.selectWeighted(TahoePlanner27.pairSelectorSeed(178.426, 233.713), List.of(cs20, cs16)).styleId() != 20) {
             throw new AssertionError("Cruel Summer->Shape of You must deterministically pick Style 20");
         }
@@ -243,6 +249,148 @@ public final class Core27Check {
         var plan = TahoeTransitionPlan.beat(beat, null, null, new TahoeTransitionPlan.DspRecipe27(outRamps, inRamps));
         outRamps.clear();
         return plan;
+    }
+
+    private static void verifyPartialRateSchedules() {
+        var lead = synthTrack(4, 150.0, new int[]{0});
+        var follow = synthTrack(5, 120.0, new int[]{0});
+        var previous = new TahoeSmartClockPlan.PlaybackEndState(0.25, 1.25);
+        for (int style : new int[]{15, 16}) {
+            var family = style == 15 ? TahoePlanner27.StrategyFamily.BEAT_MATCHED_HIPHOP
+                    : TahoePlanner27.StrategyFamily.BEAT_MATCHED_POP;
+            double fraction = style == 15 ? 0.75 : 0.5;
+            for (int inBars : new int[]{3, 4}) {
+                var out = testBarRange(lead, 4);
+                var in = testBarRange(follow, inBars);
+                var result = TahoePlanner27.scheduleRecipe(family, TahoeStyleCatalog27.byId(style), 100,
+                        new TahoeBeatCandidate(0, 0, 1, out, in, in), lead, follow, previous, null);
+                if (result == null) throw new AssertionError("Missing 26B131 aligned Style " + style);
+                var outgoing = result.schedule().outgoing();
+                var incoming = result.schedule().incoming();
+                double outSpan = out.end() - out.start();
+                double inSpan = in.end() - in.start();
+                double ratio = outSpan / inSpan;
+                double rampTime = fraction * outSpan * Math.log(ratio) / (ratio - 1.0);
+                double outWindowEnd = out.start() + fraction * outSpan;
+                double inWindowEnd = in.start() + fraction * inSpan;
+                checkClose(rampTime, outgoing.transitionTimeAtSongTime(outWindowEnd), "outgoing rate endpoint");
+                checkClose(rampTime, incoming.transitionTimeAtSongTime(inWindowEnd), "incoming rate endpoint");
+                for (var step : outgoing.stepValues()) {
+                    if (step.transitionStart() >= rampTime - 1e-9) checkClose(ratio, step.rate(), "held outgoing rate");
+                }
+                for (var step : incoming.stepValues()) {
+                    if (step.transitionStart() >= rampTime - 1e-9) checkClose(1.0, step.rate(), "held incoming unity");
+                }
+                double endTime = rampTime + (1.0 - fraction) * inSpan;
+                checkClose(endTime, outgoing.transitionTimeAtSongTime(out.end()), "outgoing shared end");
+                checkClose(endTime, incoming.transitionTimeAtSongTime(in.end()), "incoming shared end");
+                var beat = new TahoeBeatMatchedPlan(style, 1, 2, 500000, 500000,
+                        Math.round(in.end() * 1_000_000), outgoing, incoming, List.of(), List.of());
+                var plan = TahoeTransitionPlan.beat(beat, null, null,
+                        new TahoeTransitionPlan.DspRecipe27(result.outgoingRamps(), result.incomingRamps()));
+                checkClose(out.start() + 1 + endTime, plan.outgoingEndState().stretchedSong(), "chained stretched end");
+                if (style == 15) verifyDynamicDelay(plan.dspRecipe27().outgoingRamps());
+            }
+        }
+    }
+
+    private static TahoeDuration.Candidate testBarRange(List<TahoeFlexEvent> events, int bars) {
+        return new TahoeDuration.Candidate(0, events.get(0).time(), 0,
+                bars * 4, events.get(bars * 4).time(), bars);
+    }
+
+    private static void checkClose(double expected, double actual, String label) {
+        if (!(Math.abs(expected - actual) < 1e-8)) {
+            throw new AssertionError(label + " expected=" + expected + " actual=" + actual);
+        }
+    }
+
+    private static void verifyDynamicDelay(List<TahoeStyleCatalog27.ResolvedRamp> ramps) {
+        var delay = ramps.stream().filter(r -> "fx_delay_delay_time".equals(r.parameterId()))
+                .findFirst().orElseThrow();
+        // Style 15 at 150 BPM uses a 75 BPM delay beat, or 0.8 seconds.
+        checkClose(0.8, delay.startValue(), "resolved dynamic beat length");
+        var dsp = new TahoeDsp27(8000, List.of(delay));
+        var pcm = new float[2 * 6401];
+        pcm[0] = 1;
+        dsp.processStereo(pcm, 0, 6401, delay.startSec(), 1.0);
+        if (pcm[2 * 6399] != 0 || pcm[2 * 6400] <= 0) {
+            throw new AssertionError("Style 15 DSP delay must read the resolved 0.8s tap");
+        }
+    }
+
+    private static void verifyScheduleBeforeDraw() {
+        var events = synthTrack(5, 120.0, new int[]{0});
+        var lead = testBarRange(events, 4);
+        var shortFollow = testBarRange(events, 3);
+        var longFollow = testBarRange(events, 5);
+        var pop = TahoePlanner27.StrategyFamily.BEAT_MATCHED_POP;
+        var valid = new TahoeBeatCandidate(0, 0, 1, lead, shortFollow, shortFollow);
+        var invalid = new TahoeBeatCandidate(0, 1, 1, lead, longFollow, longFollow);
+        var winner = TahoePlanner27.scheduleRecipe(pop, TahoeStyleCatalog27.byId(16), 100, valid,
+                events, events, null, null);
+        var rejected = TahoePlanner27.scheduleRecipe(pop, TahoeStyleCatalog27.byId(20), 110, invalid,
+                events, events, null, null);
+        if (winner == null || rejected != null) throw new AssertionError("Expected 4:3 to pass and 4:5 to fail");
+        var unscheduled = new TahoePlanner27.Result(pop, 20, 110, invalid, List.of(), List.of(), null);
+        // Seed zero would draw the highest-scoring candidate if it had a schedule.
+        if (TahoePlanner27.selectWeighted(0, List.of(unscheduled, winner)) != winner
+                || TahoePlanner27.selectWeighted(0, List.of(unscheduled)) != null) {
+            throw new AssertionError("A schedule failure must exclude its score from the draw");
+        }
+    }
+
+    private static void verifyDsp27BeatClock() {
+        var style = TahoeStyleCatalog27.byId(18);
+        var recipe = TahoeStyleCatalog27.resolveLaneRamps(style, true, 10.0, 18.0, 120.0, 0.5);
+        var sync = recipe.stream().filter(r -> "remixfx_lfo_phase_sync".equals(r.parameterId()))
+                .findFirst().orElseThrow();
+        var gateControls = List.of(
+                remixConstant("gater_on", 1), remixConstant("gater_depth", 1), remixConstant("gater_rate", 2));
+        var synced = new ArrayList<>(gateControls);
+        synced.add(sync);
+        var dsp = new TahoeDsp27(8000, synced);
+        float[] closed = new float[512];
+        Arrays.fill(closed, 1f);
+        // The renderer joins 0.375 song seconds after the 0.5s cycle origin.
+        dsp.processStereo(closed, 0, 256, 10.375, 2.0);
+        if (closed[510] > 0.01f) throw new AssertionError("Synced gater must join the closed half-cycle");
+        dsp.reset();
+        float[] open = new float[512];
+        Arrays.fill(open, 1f);
+        dsp.processStereo(open, 0, 256, 10.0, 2.0);
+        if (open[510] != 1f) throw new AssertionError("LFO phase must start at zero on the recipe write");
+        var free = new TahoeDsp27(8000, gateControls);
+        Arrays.fill(open, 1f);
+        free.processStereo(open, 0, 256, 10.375, 2.0);
+        if (open[510] != 1f) throw new AssertionError("Gater without phase sync must free-run");
+
+        var echo = new TahoeDsp27(8000, List.of(sync, remixConstant("delay_on", 1),
+                remixConstant("delay_rate", 2), remixConstant("delay_level", 1),
+                remixConstant("delay_feedback", 0)));
+        float[] pcm = new float[2 * 2001];
+        pcm[0] = 1;
+        echo.processStereo(pcm, 0, 2001, 10, 2);
+        if (pcm[2 * 1999] != 0 || pcm[2 * 2000] != 1f) {
+            throw new AssertionError("Remix delay beat must occupy 2000 frames at 2x playback");
+        }
+
+        var repeatOn = new TahoeStyleCatalog27.ResolvedRamp("REMIX_FX", "remixfx_repeater_on",
+                10, 10, 0, 1, TahoeStyleCatalog27.Curve.LINEAR);
+        var repeater = new TahoeDsp27(8000, List.of(sync, repeatOn, remixConstant("repeater_rate", 6)));
+        float[] history = new float[2 * 250];
+        for (int frame = 0; frame < 250; frame++) history[frame * 2] = frame / 250f;
+        repeater.processStereo(history, 0, 250, 9.9375, 2.0);
+        float[] repeated = new float[2 * 126];
+        repeater.processStereo(repeated, 0, 126, 10, 2.0);
+        if (repeated[0] != 0.5f || repeated[250] != 0.5f) {
+            throw new AssertionError("Synced repeater must capture and wrap after 125 frames at 2x");
+        }
+    }
+
+    private static TahoeStyleCatalog27.ResolvedRamp remixConstant(String parameter, double value) {
+        return new TahoeStyleCatalog27.ResolvedRamp("REMIX_FX", "remixfx_" + parameter,
+                0, 0, value, value, TahoeStyleCatalog27.Curve.LINEAR);
     }
 
     private static void verifyDsp27Nodes() {

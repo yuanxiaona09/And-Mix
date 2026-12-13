@@ -105,6 +105,10 @@ record TahoeTransitionPlan(
         Objects.requireNonNull(plan);
         var regions = new Regions(plan.outgoing().songStart(), plan.outgoing().songEnd(),
                 plan.incoming().songStart(), plan.incoming().songEnd());
+        if (dspRecipe27 != null) {
+            outgoingEnd = plan.outgoing().playbackEndState();
+            incomingEnd = plan.incoming().playbackEndState();
+        }
         return new TahoeTransitionPlan(TahoePolicySelector.Algorithm.BEAT_MATCHED, plan.style(),
                 plan.lead(), plan.follow(), regions,
                 new Endpoints(plan.leadStartUs(), plan.followStartUs(), plan.followEndUs()),

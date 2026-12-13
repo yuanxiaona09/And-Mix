@@ -69,7 +69,13 @@ final class TahoePlanner27 {
     record Result(StrategyFamily family, int styleId, double score,
                   TahoeBeatCandidate candidate,
                   List<TahoeStyleCatalog27.ResolvedRamp> outgoingRamps,
-                  List<TahoeStyleCatalog27.ResolvedRamp> incomingRamps) {}
+                  List<TahoeStyleCatalog27.ResolvedRamp> incomingRamps,
+                  TahoeDuration.ScheduleProbe schedule) {
+        Result {
+            outgoingRamps = List.copyOf(outgoingRamps);
+            incomingRamps = List.copyOf(incomingRamps);
+        }
+    }
 
     private TahoePlanner27() {}
 
@@ -237,7 +243,7 @@ final class TahoePlanner27 {
         return planBeatMatched(minOutgoingStart,
                 leadEvents, leadStable, leadSegments, leadPlanningSec, leadBpm, leadGenres, leadVocals,
                 followEvents, followStable, followSegments, followPlanningSec, followBpm, followGenres, followVocals,
-                null, loudnessMap, loudnessCount, vocalMap, vocalCount, tonalityTag);
+                null, loudnessMap, loudnessCount, vocalMap, vocalCount, tonalityTag, null, null);
     }
 
     static Result planBeatMatched(
@@ -261,7 +267,9 @@ final class TahoePlanner27 {
             int loudnessCount,
             ByteBuffer vocalMap,
             int vocalCount,
-            int tonalityTag) {
+            int tonalityTag,
+            TahoeSmartClockPlan.PlaybackEndState outgoingPrevious,
+            TahoeSmartClockPlan.PlaybackEndState incomingPrevious) {
         if (leadEvents == null || followEvents == null
                 || leadStable == null || followStable == null
                 || leadEvents.isEmpty() || followEvents.isEmpty()) {
@@ -301,6 +309,7 @@ final class TahoePlanner27 {
             for (int styleId : family.styleIds) {
                 Result bestForStyle = null;
                 int bars = recipeBars(styleId);
+                var styleDef = TahoeStyleCatalog27.byId(styleId);
                 for (int li = 0; li < outgoing.size(); li++) {
                     var outCand = outgoing.get(li);
                     double outBpm = leadTempos.at(outCand);
@@ -374,16 +383,13 @@ final class TahoePlanner27 {
 
                         long matchedBars = TahoeDuration.matchedBarCount(
                                 effOut, effIn, mult, leadEvents, followEvents);
-                        if (matchedBars < Math.min(bars, 4)) continue;
-
                         // 26B131 BeatMatchedHipHop/Pop (0x2b5eb7978): require scaledInBars / outBars >= 0.75
                         if (family == StrategyFamily.BEAT_MATCHED_HIPHOP
                                 || family == StrategyFamily.BEAT_MATCHED_POP) {
-                            long outBarSpan = Math.max(1L, effOut.lastIndex() - effOut.firstIndex());
-                            long rawInBarSpan = Math.max(0L, effIn.lastIndex() - effIn.firstIndex());
-                            long scaledInBars = mult == 0 ? (rawInBarSpan / 2L)
-                                    : (mult == 2 ? (rawInBarSpan * 2L) : rawInBarSpan);
-                            if ((double) scaledInBars / (double) outBarSpan < 0.75) continue;
+                            long outBars = effOut.lastIndex() - effOut.firstIndex();
+                            if (outBars <= 0 || (double) matchedBars / outBars < 0.75) continue;
+                        } else if (matchedBars < Math.min(bars, 4)) {
+                            continue;
                         }
 
                         var scaledIn = followBoundaries.scaledCandidate(mult, effIn, followEvents);
@@ -396,16 +402,9 @@ final class TahoePlanner27 {
 
                         if (bestForStyle == null || score > bestForStyle.score()) {
                             var bc = new TahoeBeatCandidate(li, fi, mult, effOut, effIn, effIn);
-                            var styleDef = TahoeStyleCatalog27.byId(styleId);
-                            double safeLeadBpm = leadBpm > 20 ? leadBpm : outBpm;
-                            double safeFollowBpm = followBpm > 20 ? followBpm : inBpm;
-                            double outBeatSec = 60.0 / safeLeadBpm;
-                            double inBeatSec = 60.0 / safeFollowBpm;
-                            var outRamps = TahoeStyleCatalog27.resolveLaneRamps(
-                                    styleDef, true, effOut.start(), effOut.end(), safeLeadBpm, outBeatSec);
-                            var inRamps = TahoeStyleCatalog27.resolveLaneRamps(
-                                    styleDef, false, effIn.start(), effIn.end(), safeFollowBpm, inBeatSec);
-                            bestForStyle = new Result(family, styleId, score, bc, outRamps, inRamps);
+                            var scheduled = scheduleRecipe(family, styleDef, score, bc, leadEvents, followEvents,
+                                    outgoingPrevious, incomingPrevious);
+                            if (scheduled != null) bestForStyle = scheduled;
                         }
                     }
                 }
@@ -413,10 +412,42 @@ final class TahoePlanner27 {
             }
         }
 
-        if (strategyWinners.isEmpty()) return null;
-        if (strategyWinners.size() == 1) return strategyWinners.get(0);
         long selectorSeed = pairSelectorSeed(leadPlanningSec, followPlanningSec);
         return selectWeighted(selectorSeed, strategyWinners);
+    }
+
+    static Result scheduleRecipe(StrategyFamily family, TahoeStyleCatalog27.StyleDef style,
+                                 double score, TahoeBeatCandidate candidate,
+                                 List<TahoeFlexEvent> leadEvents, List<TahoeFlexEvent> followEvents,
+                                 TahoeSmartClockPlan.PlaybackEndState outgoingPrevious,
+                                 TahoeSmartClockPlan.PlaybackEndState incomingPrevious) {
+        if (style == null) return null;
+        var out = candidate.outgoing();
+        var in = candidate.incoming();
+        var outDownbeats = TahoeStepSchedule.downbeatSongTimes(out, leadEvents);
+        var inDownbeats = TahoeStepSchedule.downbeatSongTimes(in, followEvents);
+        int outBars = outDownbeats.size() - 1;
+        int inBars = inDownbeats.size() - 1;
+        int relationship = candidate.relationship();
+        if (relationship < 0 || relationship > 2) return null;
+        int scaledInBars = relationship == 0 ? inBars / 2 : relationship == 2 ? inBars * 2 : inBars;
+        // DefaultSteppedTransitionScheduler 0x2b5e7eb7c checks scaled incoming / outgoing.
+        if (outBars <= 0 || (double) scaledInBars / outBars < 0.0001 || scaledInBars > outBars) return null;
+        var outRamps = resolveLane(style, true, out);
+        var inRamps = resolveLane(style, false, in);
+        var schedule = TahoeStepSchedule.alignedBeatSchedule27(candidate, outRamps, inRamps, outDownbeats,
+                inDownbeats, outgoingPrevious, incomingPrevious);
+        return schedule == null ? null : new Result(family, style.id(), score, candidate, outRamps, inRamps, schedule);
+    }
+
+    private static List<TahoeStyleCatalog27.ResolvedRamp> resolveLane(
+            TahoeStyleCatalog27.StyleDef style, boolean outgoing, TahoeDuration.Candidate region) {
+        // 26B131 eae75c rounds region tempo to a half BPM. Hip-Hop Delay
+        // (eb87dc) uses half tempo above 120 BPM for dynamic_beat_length.
+        double beatCount = region.lastBeat() - region.firstBeat();
+        double bpm = Math.rint(120.0 * beatCount / (region.end() - region.start())) * 0.5;
+        double delayBeat = 60.0 / (bpm > 120.0 ? bpm * 0.5 : bpm);
+        return TahoeStyleCatalog27.resolveLaneRamps(style, outgoing, region.start(), region.end(), bpm, delayBeat);
     }
 
     private static double scoreStyle27(
@@ -538,7 +569,8 @@ final class TahoePlanner27 {
     /** 0x2B5EC765C, 0x2B5EC892C: rank by score and draw from truncated millipoints. */
     static Result selectWeighted(long seed, List<Result> results) {
         var ordered = results.stream()
-                .filter(result -> Double.isFinite(result.score()) && result.score() > 0.0)
+                .filter(result -> result.schedule() != null
+                        && Double.isFinite(result.score()) && result.score() > 0.0)
                 .sorted(Comparator.comparingDouble(Result::score).reversed()).toList();
         long total = 0;
         for (var result : ordered) total += (long) (result.score() * 1000.0);

@@ -69,6 +69,7 @@ final class TahoeStyleCatalog27 {
 
     record RelativeTime(double relative, double offsetSeconds) {
         double resolve(double start, double end) {
+            if (relative == 1.0) return end + offsetSeconds;
             return start + (end - start) * relative + offsetSeconds;
         }
     }
@@ -159,6 +160,14 @@ final class TahoeStyleCatalog27 {
 
     static StyleDef byId(int styleId) {
         return allStyles().get(styleId);
+    }
+
+    static ResolvedRamp timeStretchRamp(List<ResolvedRamp> ramps) {
+        for (var ramp : ramps) {
+            if ("TIME_STRETCHING".equals(ramp.instructionName()) && "ts_rate".equals(ramp.parameterId()))
+                return ramp;
+        }
+        return null;
     }
 
     /**

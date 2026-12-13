@@ -368,7 +368,7 @@ final class TahoeDuration {
                                                         double followStart, double followEnd, long followIntervals,
                                                         int multiplier, ByteBuffer output);
 
-    private static final int SCHEDULE_CAPACITY = 1024;
+    static final int SCHEDULE_CAPACITY = 1024;
     private static final int SCHEDULE_STEP_BYTES = 6 * Double.BYTES;
     record ScheduleStep(double songStart, double songEnd, double stretchedStart, double stretchedEnd,
                         double transitionStart, double transitionEnd) {
@@ -390,6 +390,10 @@ final class TahoeDuration {
         double songStart() { return schedule.get(0).songStart(); }
         double songEnd() { return schedule.get(steps() - 1).songEnd(); }
         double transitionStart() { return schedule.get(0).transitionStart(); }
+        TahoeSmartClockPlan.PlaybackEndState playbackEndState() {
+            var last = schedule.get(steps() - 1);
+            return new TahoeSmartClockPlan.PlaybackEndState(last.songEnd(), last.stretchedEnd());
+        }
         double firstRate() { return schedule.get(0).rate(); }
         double lastRate() { return schedule.get(steps() - 1).rate(); }
 
@@ -674,49 +678,15 @@ final class TahoeDuration {
                 outgoingRates, incomingRates);
     }
 
-    /** Builds a {@link TahoeBeatMatchedPlan} for a macOS 27.2.1 (26B131) winning
-     *  strategy (Styles 8, 9, 12, 15, 16, 17, 18, 19, 20). Uses the shared
-     *  StructuredScheduleCalculator beat grid while delegating all DSP effects
-     *  to {@link TahoeDsp27}. */
-    static TahoeBeatMatchedPlan preparedBeatPlan27(TahoePlanner27.Result res27,
-                                                   int leadId, int followId,
-                                                   List<TahoeFlexEvent> leadEvents,
-                                                   List<TahoeFlexEvent> followEvents,
-                                                   TahoeSmartClockPlan.PlaybackEndState outgoingPrevious,
-                                                   TahoeSmartClockPlan.PlaybackEndState incomingPrevious) {
-        if (res27 == null || res27.candidate() == null) return null;
+    /** Projects the Core 27 schedule already admitted by the selector. */
+    static TahoeBeatMatchedPlan preparedBeatPlan27(TahoePlanner27.Result res27, int leadId, int followId) {
         var candidate = res27.candidate();
-        // All 27.2.1 beat-matched styles use the same StructuredScheduleCalculator
-        // beat-rate curve; pass 8 as the schedule template ID.
-        var schedule = preparedBeatSchedule(8, candidate.outgoing(), candidate.incoming(),
-                candidate.relationship(), outgoingPrevious, incomingPrevious);
-        var continuous = styleEightRamps(candidate.outgoing(), candidate.incoming(),
-                candidate.relationship());
-        if (continuous.size() == 2 && leadEvents != null && followEvents != null) {
-            var outgoingDownbeats = TahoeStepSchedule.downbeatSongTimes(candidate.outgoing(), leadEvents);
-            var incomingDownbeats = TahoeStepSchedule.downbeatSongTimes(candidate.incoming(), followEvents);
-            int outBars = outgoingDownbeats.size() - 1;
-            int inBars = incomingDownbeats.size() - 1;
-            int rel = candidate.relationship() & 0x7F;
-            int scaledInBars = rel == 0 ? (inBars / 2) : (rel == 2 ? (inBars * 2) : inBars);
-            if (outBars > 0 && inBars > 0 && outBars == scaledInBars) {
-                var aligned = TahoeStepSchedule.alignedBeatSchedule(candidate.outgoing(),
-                        outgoingDownbeats, candidate.incoming(), incomingDownbeats,
-                        TahoeStepSchedule.DEFAULT_STEP_SECONDS);
-                if (aligned != null) {
-                    schedule = new ScheduleProbe(0, aligned.outgoing(), aligned.incoming());
-                }
-            }
-        }
-        if (schedule.status() != 0 || schedule.outgoing().steps() == 0 || schedule.incoming().steps() == 0)
-            return null;
+        var schedule = res27.schedule();
         int effectTemplate = res27.styleId() == 12 ? 12 : (res27.styleId() == 9 ? 9 : 8);
         var effects = beatMatchedEffects(effectTemplate, candidate.outgoing(), candidate.incoming());
         var gains = effects != null ? projectStyleEightGain(effects, schedule) : List.<StyleEightGain>of();
         var outgoingRates = TahoeStepSchedule.steppedRamps(schedule.outgoing());
         var incomingRates = TahoeStepSchedule.steppedRamps(schedule.incoming());
-        if (outgoingRates.isEmpty()) outgoingRates = continuous.size() > 0 ? List.of(continuous.get(0)) : List.of();
-        if (incomingRates.isEmpty()) incomingRates = continuous.size() > 1 ? List.of(continuous.get(1)) : List.of();
         return new TahoeBeatMatchedPlan(res27.styleId(), leadId, followId,
                 Math.round(schedule.outgoing().songStart() * 1_000_000),
                 Math.round(schedule.incoming().songStart() * 1_000_000),

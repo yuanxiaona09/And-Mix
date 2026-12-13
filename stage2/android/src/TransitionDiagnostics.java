@@ -984,8 +984,10 @@ public final class TransitionDiagnostics extends XposedModule {
         try {
             if (candidate.payload() instanceof BeatPolicyPayload beat) {
                 var plan = beat.plan();
-                var ends = planEndStates(placement, plan.outgoing().songStart(), plan.outgoing().songEnd(),
-                        plan.incoming().songStart(), plan.incoming().songEnd());
+                var ends = beat.dspRecipe27() == null
+                        ? planEndStates(placement, plan.outgoing().songStart(), plan.outgoing().songEnd(),
+                                plan.incoming().songStart(), plan.incoming().songEnd())
+                        : null;
                 return TahoeTransitionPlan.beat(plan,
                         ends == null ? null : ends[0], ends == null ? null : ends[1], beat.dspRecipe27());
             }
@@ -4913,15 +4915,14 @@ public final class TransitionDiagnostics extends XposedModule {
                                             follow.events(), follow.stableRanges(), follow.segments(),
                                             followMs / 1000.0, followBpmVal, followGenreIds, followRegions,
                                             leadLoudnessMap, loudnessMap, loudnessMap == null ? 0 : loudness.length,
-                                            vocalMap, vocalCount, tonalityTag);
+                                            vocalMap, vocalCount, tonalityTag, leadPrevious, followPrevious);
                                 }
                                 if (res27 != null) {
                                     dspRecipe27 = new TahoeTransitionPlan.DspRecipe27(
                                             res27.outgoingRamps(), res27.incomingRamps());
                                     chosenWinner = new TahoeBeatRanking.Winner<>(
                                             res27.styleId(), res27.score(), res27.candidate());
-                                    proposal = TahoeDuration.preparedBeatPlan27(res27, leadId, followId,
-                                            lead.events(), follow.events(), leadPrevious, followPrevious);
+                                    proposal = TahoeDuration.preparedBeatPlan27(res27, leadId, followId);
                                     emit("tahoe-core27-selected" + pair
                                             + " family=" + res27.family().name
                                             + " style=" + res27.styleId()

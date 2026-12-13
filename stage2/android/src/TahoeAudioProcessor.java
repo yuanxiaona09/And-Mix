@@ -1134,6 +1134,7 @@ public final class TahoeAudioProcessor implements InvocationHandler {
         int produced = frames;
         int resampledFrames = produced;
         boolean pitched = false;
+        double renderedStartRate = 1.0;
         if (sampleBytes >= 2 && produced > 0) {
             ByteBuffer previous = PITCHED_OUTPUT.get();
             boolean already = previous == input;
@@ -1183,6 +1184,7 @@ public final class TahoeAudioProcessor implements InvocationHandler {
                     }
                     if (pitch != null) {
                         float[] stretched;
+                        renderedStartRate = rate;
                         if (ratePlan != null && Double.isFinite(song) && inRate > 0 && produced > 512) {
                             // Feed NewTimePitch in 512-frame (~10.67 ms) hops so tempo ramps
                             // update smoothly every STFT hop instead of jumping every 85.3 ms.
@@ -1197,6 +1199,7 @@ public final class TahoeAudioProcessor implements InvocationHandler {
                                 if (!Double.isFinite(hopRate) || hopRate <= 0.2 || hopRate >= 5.0) {
                                     hopRate = rate;
                                 }
+                                if (off == 0) renderedStartRate = hopRate;
                                 traceRate(hopRate);
                                 float[] slice = java.util.Arrays.copyOfRange(
                                         out, off * channels, (off + chunk) * channels);
@@ -1305,7 +1308,7 @@ public final class TahoeAudioProcessor implements InvocationHandler {
                             + " window=" + fmt(arm27.startSec()) + "-" + fmt(arm27.endSec()));
                 }
                 TahoeDsp27 dsp27 = arm27.dsp();
-                dsp27.processStereo(out, 0, produced, song, playbackRate);
+                dsp27.processStereo(out, 0, produced, song, pitched ? renderedStartRate : 1.0);
                 dsp27ActiveFrames += produced;
                 transitionFrames.observe(dsp27ActiveFrames);
                 double lp = dsp27.lastLpHz();

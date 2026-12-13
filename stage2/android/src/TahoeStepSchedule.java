@@ -2,6 +2,7 @@ package dev.amautomix.diagnostics;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.TreeSet;
 
 /** Pure Java reference for Tahoe 25G83's stepped time-stretching schedule.
  *  The production audio path consumes the native step buffer; this type is the
@@ -163,6 +164,93 @@ final class TahoeStepSchedule {
     record AlignedBeat(TahoeDuration.ScheduleLane outgoing,
                        TahoeDuration.ScheduleLane incoming,
                        List<Double> transitionAnchors) {}
+
+    /** 26B131 rate tags select the outgoing and incoming tempo endpoints.
+     * A shared clock maps both regions by normalized progress, including
+     * when the incoming region spans fewer scaled bars than the outgoing one. */
+    static TahoeDuration.ScheduleProbe alignedBeatSchedule27(
+            TahoeBeatCandidate candidate,
+            List<TahoeStyleCatalog27.ResolvedRamp> outgoingRamps,
+            List<TahoeStyleCatalog27.ResolvedRamp> incomingRamps,
+            List<Double> outgoingDownbeats, List<Double> incomingDownbeats,
+            TahoeSmartClockPlan.PlaybackEndState outgoingPrevious,
+            TahoeSmartClockPlan.PlaybackEndState incomingPrevious) {
+        var out = candidate.outgoing();
+        var in = candidate.incoming();
+        double outSpan = out.end() - out.start();
+        double inSpan = in.end() - in.start();
+        if (!(outSpan > 0.0) || !(inSpan > 0.0)
+                || !Double.isFinite(outSpan) || !Double.isFinite(inSpan)) return null;
+
+        var outRate = TahoeStyleCatalog27.timeStretchRamp(outgoingRamps);
+        var inRate = TahoeStyleCatalog27.timeStretchRamp(incomingRamps);
+        if (outRate == null || inRate == null || outRate.startValue() != 1.0
+                || outRate.endValue() != 2.0 || inRate.startValue() != 2.0 || inRate.endValue() != 1.0
+                || outRate.curve() != TahoeStyleCatalog27.Curve.LINEAR
+                || inRate.curve() != TahoeStyleCatalog27.Curve.LINEAR) return null;
+        double from = outRate.startSec();
+        double to = outRate.endSec();
+        double outExitRate = outSpan / inSpan;
+        if (!(from >= out.start() && to > from && to <= out.end())
+                || Math.abs((from - out.start()) / outSpan - (inRate.startSec() - in.start()) / inSpan) > 1e-9
+                || Math.abs((to - out.start()) / outSpan - (inRate.endSec() - in.start()) / inSpan) > 1e-9)
+            return null;
+        var clock = TahoeBeatRatePlan.of(List.of(
+                new TahoeDuration.RateRamp(from, to, 1.0, outExitRate),
+                new TahoeDuration.RateRamp(to, out.end(), outExitRate, outExitRate)));
+        double duration = clock.durationFor(out.start(), out.end());
+        if (!Double.isFinite(duration) || duration < DEFAULT_STEP_SECONDS
+                || duration / DEFAULT_STEP_SECONDS >= TahoeDuration.SCHEDULE_CAPACITY) return null;
+
+        var anchors = new TreeSet<Double>();
+        anchors.add(0.0);
+        anchors.add(duration);
+        for (double time : outgoingDownbeats) anchors.add(clock.durationFor(out.start(), time));
+        for (double time : incomingDownbeats) {
+            if (time > in.start() && time < in.end()) {
+                double song = out.start() + (time - in.start()) * outExitRate;
+                anchors.add(clock.durationFor(out.start(), song));
+            }
+        }
+        var steps = new TreeSet<>(boundaries(new ArrayList<>(anchors), DEFAULT_STEP_SECONDS));
+        // A catalog rate endpoint must remain a step boundary even when it lies
+        // within one preferred step of a bar anchor.
+        steps.add(clock.durationFor(out.start(), from));
+        steps.add(clock.durationFor(out.start(), to));
+        double outStretched = stretchedOrigin(out.start(), outgoingPrevious);
+        double inStretched = stretchedOrigin(in.start(), incomingPrevious);
+        if (!Double.isFinite(outStretched) || !Double.isFinite(inStretched)) return null;
+
+        var outgoing = new ArrayList<TahoeDuration.ScheduleStep>();
+        var incoming = new ArrayList<TahoeDuration.ScheduleStep>();
+        double prevTime = 0.0;
+        double prevOut = out.start();
+        double prevIn = in.start();
+        for (double time : steps) {
+            if (time - prevTime <= 1e-9) continue;
+            double songOut = time == duration ? out.end() : clock.songAtOutput(out.start(), time);
+            double songIn = time == duration ? in.end() : in.start() + (songOut - out.start()) / outExitRate;
+            if (!(songOut > prevOut && songIn > prevIn)) return null;
+            var outStep = new TahoeDuration.ScheduleStep(prevOut, songOut,
+                    outStretched + prevTime, outStretched + time, prevTime, time);
+            var inStep = new TahoeDuration.ScheduleStep(prevIn, songIn,
+                    inStretched + prevTime, inStretched + time, prevTime, time);
+            if (!(outStep.rate() > 0.0 && inStep.rate() > 0.0)
+                    || !Double.isFinite(outStep.rate()) || !Double.isFinite(inStep.rate())) return null;
+            outgoing.add(outStep);
+            incoming.add(inStep);
+            prevTime = time;
+            prevOut = songOut;
+            prevIn = songIn;
+        }
+        if (prevTime != duration || outgoing.size() > TahoeDuration.SCHEDULE_CAPACITY) return null;
+        return new TahoeDuration.ScheduleProbe(0, new TahoeDuration.ScheduleLane(outgoing),
+                new TahoeDuration.ScheduleLane(incoming));
+    }
+
+    private static double stretchedOrigin(double song, TahoeSmartClockPlan.PlaybackEndState previous) {
+        return previous == null ? song : song + (previous.stretchedSong() - previous.song());
+    }
 
     private static double[] resampleDownbeats(List<Double> values, int intervals) {
         int last = values.size() - 1;

@@ -38,6 +38,7 @@ final class TahoeDsp27 {
     private final boolean hasDryMixer;
     private final boolean hasWetMixer;
     private final boolean hasOutGain;
+    private final TahoeStyleCatalog27.ResolvedRamp lfoSync;
 
     // Main lane filters (AUHipass1, AULowpass1)
     private final Biquad hp1 = new Biquad();
@@ -98,6 +99,10 @@ final class TahoeDsp27 {
         this.hasDryMixer = hasParam("fx_mixer_dry");
         this.hasWetMixer = hasParam("fx_mixer_wet");
         this.hasOutGain = hasParam("out_gain");
+        // 26B131 Styles 17–20 issue a positive phase-sync write at lane start.
+        this.lfoSync = this.ramps.stream()
+                .filter(ramp -> "remixfx_lfo_phase_sync".equals(ramp.parameterId()))
+                .findFirst().orElse(null);
 
         int maxDelaySamples = Math.max(2048, (int) Math.ceil(this.sampleRate * 2.5));
         if (hasAuxDelay) {
@@ -182,15 +187,23 @@ final class TahoeDsp27 {
         if (pcm == null || frames <= 0) return;
         double safeRate = (Double.isFinite(rateScale) && rateScale > 0.1 && rateScale < 4.0) ? rateScale : 1.0;
         int pos = 0;
+        double songPerFrame = safeRate / sampleRate;
         while (pos < frames) {
             int chunk = Math.min(SUBBLOCK_FRAMES, frames - pos);
-            double midSongSec = startSongSec + ((pos + chunk * 0.5) / sampleRate) * safeRate;
-            processSubBlock(pcm, offset + pos * 2, chunk, midSongSec);
+            double songSec = startSongSec + pos * songPerFrame;
+            if (lfoSync != null && songSec < lfoSync.startSec()) {
+                // Split at the frame carrying the write so preroll cannot
+                // trigger AURemixFX parameter 31 before the transition.
+                double framesToSync = Math.ceil((lfoSync.startSec() - songSec) / songPerFrame);
+                if (framesToSync < chunk) chunk = Math.max(1, (int) framesToSync);
+            }
+            processSubBlock(pcm, offset + pos * 2, chunk, songSec, songPerFrame);
             pos += chunk;
         }
     }
 
-    private void processSubBlock(float[] pcm, int base, int frames, double songSec) {
+    private void processSubBlock(float[] pcm, int base, int frames, double firstSongSec, double songPerFrame) {
+        double songSec = firstSongSec + frames * 0.5 * songPerFrame;
         float playerGain = hasPlayerGain ? (float) eval("player_gain", songSec, 1.0) : 1.0f;
         float outGain = hasOutGain ? (float) eval("out_gain", songSec, 1.0) : 1.0f;
 
@@ -288,6 +301,13 @@ final class TahoeDsp27 {
             rxRevDry = (float) clamp(eval("remixfx_reverb_dry", songSec, 1.0), 0.0, 1.0);
             rxRevWet = (float) clamp(eval("remixfx_reverb_wet", songSec, 0.8), 0.0, 1.0);
         }
+        // AURemixFX 0x2ad6527d0 clears the phase origin on a positive write.
+        // Derive phase from that song-clock origin so it advances through
+        // bypassed modules and when a renderer first enters mid-transition.
+        boolean synced = lfoSync != null && firstSongSec >= lfoSync.startSec()
+                && lfoSync.sample(firstSongSec) > 0.0;
+        double beatSec = 60.0 / rxBpm;
+        double remixBeatFrames = synced ? beatSec / songPerFrame : beatSec * sampleRate;
 
         // Configure wet/dry send-return parameters
         boolean useWetBranch = hasAuxDelay || hasAuxReverb;
@@ -322,7 +342,7 @@ final class TahoeDsp27 {
                 if (!repActive || clampedRate != repLastRate) {
                     double beats = REPEATER_BEATS[clampedRate];
                     int len = Math.max(64, Math.min(repBufL.length - 4,
-                            (int) Math.round(beats * (60.0 / rxBpm) * sampleRate)));
+                            (int) Math.round(beats * remixBeatFrames)));
                     repLoopLen = len;
                     repLoopStart = (repWrite - len + repBufL.length) % repBufL.length;
                     repLoopPos = 0;
@@ -338,20 +358,22 @@ final class TahoeDsp27 {
         double gaterInc = 0.0;
         if (rxGateOn) {
             int idx = Math.max(0, Math.min(GATER_BEATS.length - 1, rxGateRate));
-            double periodSamples = Math.max(32.0, GATER_BEATS[idx] * (60.0 / rxBpm) * sampleRate);
+            double periodSamples = Math.max(32.0, GATER_BEATS[idx] * remixBeatFrames);
             gaterInc = 1.0 / periodSamples;
+            if (synced) gaterPhase = phaseAt(firstSongSec, lfoSync.startSec(), GATER_BEATS[idx] * beatSec);
         }
         double flangerInc = 0.0;
         if (rxFlangeOn) {
             int idx = Math.max(0, Math.min(FLANGER_BEATS.length - 1, rxFlangeRate));
-            double periodSamples = Math.max(64.0, FLANGER_BEATS[idx] * (60.0 / rxBpm) * sampleRate);
+            double periodSamples = Math.max(64.0, FLANGER_BEATS[idx] * remixBeatFrames);
             flangerInc = TWO_PI / periodSamples;
+            if (synced) flangerPhase = TWO_PI * phaseAt(firstSongSec, lfoSync.startSec(), FLANGER_BEATS[idx] * beatSec);
         }
         int rxDelaySamples = 1;
         if (rxDelayOn && rxDelayBufL != null) {
             int idx = Math.max(0, Math.min(DELAY_BEATS.length - 1, rxDelayRate));
             rxDelaySamples = Math.max(16, Math.min(rxDelayBufL.length - 4,
-                    (int) Math.round(DELAY_BEATS[idx] * (60.0 / rxBpm) * sampleRate)));
+                    (int) Math.round(DELAY_BEATS[idx] * remixBeatFrames)));
         }
         if (rxRevOn && rxReverb != null) {
             rxReverb.setDecay(rxRevTime);
@@ -537,6 +559,11 @@ final class TahoeDsp27 {
         int i1 = (i0 + 1) % len;
         float frac = pos - (int) pos;
         return buf[i0] + (buf[i1] - buf[i0]) * frac;
+    }
+
+    private static double phaseAt(double songSec, double originSec, double periodSec) {
+        double cycles = (songSec - originSec) / periodSec;
+        return cycles - Math.floor(cycles);
     }
 
     private static float clampAudio(float v) {
