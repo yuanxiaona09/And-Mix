@@ -21,7 +21,7 @@ final class TahoeDsp27 {
     // Logic / AURemixFX beat subdivision table (beats per cycle)
     // 0=1 bar (4 beats), 1=1/2 (2 beats), 2=1/4 (1 beat), 3=1/8 (0.5),
     // 4=1/16 (0.25), 5=1/32 (0.125), 6=1/64 (0.0625), 7=1/32 (0.125)
-    private static final double[] REPEATER_BEATS = {4.0, 2.0, 1.0, 0.5, 0.25, 0.125, 0.0625, 0.0625};
+    private static final double[] REPEATER_BEATS = {8.0, 4.0, 2.0, 1.0, 0.5, 0.25, 0.125, 0.0625};
     private static final double[] GATER_BEATS = {4.0, 2.0, 1.0, 0.5, 0.333333, 0.25, 0.166667, 0.125, 0.0625};
     private static final double[] FLANGER_BEATS = {16.0, 8.0, 4.0, 2.0, 1.0, 0.5, 0.25, 0.125};
     private static final double[] DELAY_BEATS = {4.0, 2.0, 1.0, 0.75, 0.5, 0.375, 0.25, 0.125};
@@ -61,8 +61,8 @@ final class TahoeDsp27 {
     private final Biquad rxFilterA = new Biquad();
     private final Biquad rxFilterB = new Biquad();
     private final List<TahoeStyleCatalog27.ResolvedRamp> repeaterControls;
-    private final float[] repBufL;
-    private final float[] repBufR;
+    private float[] repBufL;
+    private float[] repBufR;
     private boolean repCapturing = false;
     private int repCapturePos = 0;
     private boolean repActive = false;
@@ -120,8 +120,10 @@ final class TahoeDsp27 {
         this.auxReverb = hasAuxReverb ? new SimpleFdnReverb(this.sampleRate) : null;
 
         if (hasRemixFx) {
-            this.repBufL = new float[maxDelaySamples];
-            this.repBufR = new float[maxDelaySamples];
+            if (!repeaterControls.isEmpty()) {
+                this.repBufL = new float[maxDelaySamples];
+                this.repBufR = new float[maxDelaySamples];
+            }
             int flangerCap = Math.max(256, (int) Math.ceil(this.sampleRate * 0.03));
             this.flangerBufL = new float[flangerCap];
             this.flangerBufR = new float[flangerCap];
@@ -519,8 +521,11 @@ final class TahoeDsp27 {
         int clampedRate = (int) Math.round(clamp(rate, 0, REPEATER_BEATS.length - 1));
         if (repActive && clampedRate == repLastRate) return;
 
-        repLoopLen = (int) Math.max(1, Math.min(repBufL.length,
-                Math.round(REPEATER_BEATS[clampedRate] * remixBeatFrames)));
+        repLoopLen = (int) Math.max(1, Math.round(REPEATER_BEATS[clampedRate] * remixBeatFrames));
+        if (repLoopLen > repBufL.length) {
+            repBufL = Arrays.copyOf(repBufL, repLoopLen);
+            repBufR = Arrays.copyOf(repBufR, repLoopLen);
+        }
         if (!repActive) {
             repCapturePos = 0;
             repLoopPos = 0;

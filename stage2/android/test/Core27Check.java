@@ -378,12 +378,12 @@ public final class Core27Check {
         var repeatOn = new TahoeStyleCatalog27.ResolvedRamp("REMIX_FX", "remixfx_repeater_on",
                 10, 10, 0, 1, TahoeStyleCatalog27.Curve.LINEAR);
         var repeater = new TahoeDsp27(8000, List.of(sync, repeatOn, remixConstant("repeater_rate", 6)));
-        float[] repeated = new float[2 * 251];
+        float[] repeated = new float[2 * 501];
         repeated[0] = 0.5f;
-        repeater.processStereo(repeated, 0, 251, 10, 2.0);
-        if (repeated[0] != 0.5f || repeated[248] != 0f
-                || repeated[250] != 0.5f || repeated[500] != 0.5f) {
-            throw new AssertionError("Synced repeater must capture and wrap after 125 frames at 2x");
+        repeater.processStereo(repeated, 0, 501, 10, 2.0);
+        if (repeated[0] != 0.5f || repeated[498] != 0f
+                || repeated[500] != 0.5f || repeated[1000] != 0.5f) {
+            throw new AssertionError("Synced repeater must capture and wrap after 250 frames at 2x");
         }
     }
 
@@ -440,8 +440,8 @@ public final class Core27Check {
         delay.processStereo(echo, 0, 256, 0.3, 1.0);
         requireSilence(echo, "Delay must discard buffered audio on reset");
 
-        // At 120 BPM, rate 2 captures one beat (4000 frames at 8 kHz).
-        int loopFrames = sampleRate / 2;
+        // At 120 BPM, rate 2 captures two beats (8000 frames at 8 kHz).
+        int loopFrames = sampleRate;
         int triggerFrame = 19;
         double triggerSec = triggerFrame * (1.0 / sampleRate);
         var repeater = new TahoeDsp27(sampleRate, List.of(
@@ -461,7 +461,7 @@ public final class Core27Check {
         repeater.processStereo(pcm, 0, totalFrames, 0.0, 1.0);
         for (int sample = 0; sample < playbackStart * 2; sample++) {
             if (pcm[sample] != input[sample]) {
-                throw new AssertionError("Repeater must pass through the full first beat at sample " + sample);
+                throw new AssertionError("Repeater must pass through both beats at sample " + sample);
             }
         }
         for (int sample = playbackStart * 2; sample < pcm.length; sample++) {
@@ -480,15 +480,27 @@ public final class Core27Check {
         requireSilence(afterReset, "Repeater must discard its captured loop on reset");
 
         // Shorten a two-beat loop both during capture and during playback.
-        verifyRepeaterRateChange(sampleRate, loopFrames, loopFrames + 128, 0);
-        verifyRepeaterRateChange(sampleRate, loopFrames, loopFrames * 3 + 128, 128);
+        int oneBeatFrames = sampleRate / 2;
+        verifyRepeaterRateChange(sampleRate, oneBeatFrames, oneBeatFrames + 128, 0);
+        verifyRepeaterRateChange(sampleRate, oneBeatFrames, oneBeatFrames * 3 + 128, 128);
+
+        // The eight-beat setting is four seconds at 120 BPM.
+        var slowest = new TahoeDsp27(sampleRate, List.of(
+                remixConstant("repeater_on", 1), remixConstant("repeater_rate", 0)));
+        int eightBeatFrames = sampleRate * 4;
+        float[] longPhrase = new float[(eightBeatFrames + 1) * 2];
+        longPhrase[0] = 0.5f;
+        slowest.processStereo(longPhrase, 0, eightBeatFrames + 1, 0.0, 1.0);
+        if (longPhrase[2 * (eightBeatFrames - 1)] != 0f || longPhrase[2 * eightBeatFrames] != 0.5f) {
+            throw new AssertionError("Repeater rate 0 must capture all eight beats");
+        }
     }
 
     private static void verifyRepeaterRateChange(int sampleRate, int loopFrames, int changeFrame, int expectedPos) {
         double changeSec = (double) changeFrame / sampleRate;
         var repeater = new TahoeDsp27(sampleRate, List.of(remixConstant("repeater_on", 1),
                 new TahoeStyleCatalog27.ResolvedRamp("REMIX_FX", "remixfx_repeater_rate",
-                        changeSec, changeSec, 1, 2, TahoeStyleCatalog27.Curve.LINEAR)));
+                        changeSec, changeSec, 2, 3, TahoeStyleCatalog27.Curve.LINEAR)));
         float[] initial = new float[changeFrame * 2];
         initial[0] = 0.25f;
         initial[1] = -0.125f;

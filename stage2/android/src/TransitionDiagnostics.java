@@ -298,11 +298,7 @@ public final class TransitionDiagnostics extends XposedModule {
                                 int lane, String phase, double songDelta) {}
     private static final java.util.WeakHashMap<Object, NativeWindow> NATIVE_WINDOWS =
             new java.util.WeakHashMap<>();
-    private static final java.util.Set<Object> ARMED_WINDOWS =
-            java.util.Collections.synchronizedSet(
-                    java.util.Collections.newSetFromMap(new java.util.WeakHashMap<>()));
-    private record PendingLaneArm(TahoeTransitionPlan plan, int lane, long rendererOffsetUs,
-                                  Object holder, NativeWindow window, String source) {}
+    private record PendingLaneArm(TahoeTransitionPlan plan, int lane, Object holder, NativeWindow window) {}
     private final java.util.Map<TahoeAudioProcessor, PendingLaneArm> pendingLaneArms =
             java.util.Collections.synchronizedMap(new WeakHashMap<>());
     /** Last successfully armed lane plan per processor. ExoPlayer reconfigures
@@ -1737,15 +1733,12 @@ public final class TransitionDiagnostics extends XposedModule {
         }
     }
     private TahoeBeatMatchedPlan sampledBeatMatchedPlan;
-    private Object seekFixturePeriod;
-    private SmartCandidate seekFixtureSmartCandidate;
-    private long seekFixturePositionUs;
-    private long seekFixtureRendererStartUs;
-    private volatile long activeBeatTransitionOriginNs;
-    private Object delayedEntrancePeriod;
-    private SmartCandidate delayedEntranceSmartCandidate;
-    private Object delayedEntrancePlayer;
-    private long delayedEntranceUs;
+    private record EntranceSeek(Object holder, long songStartUs, long rendererStartUs, long originNs) {}
+    private EntranceSeek pendingEntranceSeek;
+    private volatile EntranceSeek appliedEntranceSeek;
+    private record IncomingPreroll(long songStartUs, long startUs, long rendererOffsetUs) {}
+    private final java.util.Map<Object, IncomingPreroll> incomingPrerolls =
+            java.util.Collections.synchronizedMap(new WeakHashMap<>());
     private long smartPcmToastRequest = -1;
     private volatile boolean active;
     private static volatile long lastSmartIdleMs;
@@ -2308,7 +2301,10 @@ public final class TransitionDiagnostics extends XposedModule {
                 }
                 synchronized (this) { pendingCandidatePair = null; }
                 synchronized (armedTransitions) { armedTransitions.clear(); }
-                ARMED_WINDOWS.clear();
+                switch (method.getName()) {
+                    case "seekToInternal", "resetInternal", "stopInternal", "releaseInternal" ->
+                            clearTransitionArms();
+                }
                 admittedPairs.clear();
                 exclusiveOutput.clearArmedTransition();
                 playbackContexts.invalidate();
@@ -2619,13 +2615,11 @@ public final class TransitionDiagnostics extends XposedModule {
                                             periodItem.invoke(control, outgoing),
                                             periodItem.invoke(control, incoming), smartEntrance);
                                 }
-                                seekFixturePeriod = null;
-                                seekFixtureSmartCandidate = null;
+                                pendingEntranceSeek = null;
+                                appliedEntranceSeek = null;
                                 if (smartEntrance != null) {
-                                    seekFixturePeriod = incoming;
-                                    seekFixtureSmartCandidate = smartEntrance;
-                                    seekFixturePositionUs = requestedFollowUs;
-                                    seekFixtureRendererStartUs = plannedRendererStartUs;
+                                    pendingEntranceSeek = new EntranceSeek(incoming, requestedFollowUs,
+                                            plannedRendererStartUs, 0);
                                     emit("tahoe-smart-entrance-trigger request=" + smartEntrance.request()
                                             + " plannedRendererStartUs=" + plannedRendererStartUs
                                             + " followSongUs=" + requestedFollowUs);
@@ -2636,11 +2630,9 @@ public final class TransitionDiagnostics extends XposedModule {
                                         && target != null && outgoing != null && incoming != null
                                         && id(periodItem.invoke(chain.getThisObject(), outgoing)) == target.lead()
                                         && id(periodItem.invoke(chain.getThisObject(), incoming)) == target.follow()) {
-                                    seekFixturePeriod = incoming;
-                                    seekFixturePositionUs = target.followStartUs();
-                                    seekFixtureRendererStartUs = plannedRendererStartUs;
-                                    activeBeatTransitionOriginNs = SystemClock.elapsedRealtimeNanos()
-                                            - beatIncomingDeltaUs * 1000L;
+                                    long originNs = SystemClock.elapsedRealtimeNanos() - beatIncomingDeltaUs * 1000L;
+                                    pendingEntranceSeek = new EntranceSeek(incoming, target.followStartUs(),
+                                            plannedRendererStartUs, originNs);
                                     emit("tahoe-entrance-trigger early=true plannedRendererStartUs="
                                             + plannedRendererStartUs);
                                     timeline("R", timelineRequest, target.followStartUs() / 1_000_000.0, 2,
@@ -2715,12 +2707,10 @@ public final class TransitionDiagnostics extends XposedModule {
                     Object resetControl = chain.getThisObject();
                     NativeWindow resetWindow;
                     synchronized (NATIVE_WINDOWS) { resetWindow = NATIVE_WINDOWS.remove(resetControl); }
-                    ARMED_WINDOWS.remove(resetControl);
                     synchronized (armedTransitions) { armedTransitions.remove(resetControl); }
+                    clearTransitionArms();
                     exclusiveOutput.clearArmedTransition();
-                    // Emit the summary for every reset window, including the
-                    // first/last pair. The previous ARMED_WINDOWS guard dropped
-                    // a transition whose arm had already been consumed.
+                    // Emit the summary for every reset window, including the first and last pair.
                     if (resetWindow != null) {
                         emitTransitionSummary(resetControl, resetWindow, "reset");
                         synchronized (WINDOW_PROCESSORS) { WINDOW_PROCESSORS.remove(resetWindow); }
@@ -2728,8 +2718,6 @@ public final class TransitionDiagnostics extends XposedModule {
                     }
                     synchronized (ACTIVE_LANE_PROCESSORS) { ACTIVE_LANE_PROCESSORS.remove(resetControl); }
                     TahoeAudioProcessor.disarmAll("fade-reset");
-                    synchronized (armedLanes) { armedLanes.clear(); }
-                    synchronized (pendingLaneArms) { pendingLaneArms.clear(); }
                     admittedPairs.clear();
                     return stateEvent("transition-reset").intercept(chain);
                 }),
@@ -2740,29 +2728,34 @@ public final class TransitionDiagnostics extends XposedModule {
                     if (active && incoming != null) {
                         try {
                             Object source = periodSource.get(incoming);
-                            if (FallbackPlaybackFixture.STYLE_EIGHT_SEEK && seekFixturePeriod == incoming) {
-                                seekFixturePeriod = null;
-                                var seekSmart = seekFixtureSmartCandidate;
-                                seekFixtureSmartCandidate = null;
-                                long requestedUs = seekFixturePositionUs;
-                                long bufferedUs = (Long) holderBuffered.invoke(incoming);
-                                if (holderPrepared.getBoolean(incoming) && bufferedUs > requestedUs) {
+                            EntranceSeek entrance = pendingEntranceSeek;
+                            if (FallbackPlaybackFixture.STYLE_EIGHT_SEEK
+                                    && entrance != null && entrance.holder() == incoming) {
+                                pendingEntranceSeek = null;
+                                long requestedUs = entrance.songStartUs();
+                                if (holderPrepared.getBoolean(incoming)) {
                                     Object info = periodInfo.get(incoming);
                                     long oldStartUs = startPosition.getLong(info);
+                                    long oldOffsetUs = (Long) rendererOffset.invoke(incoming);
                                     long nativeStartUs = (Long) periodStart.invoke(incoming);
-                                    long chosenStartUs = seekFixtureRendererStartUs == Long.MIN_VALUE
-                                            ? nativeStartUs : seekFixtureRendererStartUs;
+                                    long chosenStartUs = entrance.rendererStartUs() == Long.MIN_VALUE
+                                            ? nativeStartUs : entrance.rendererStartUs();
                                     Object updatedInfo = updateInfoStart.invoke(info, requestedUs);
                                     long actualUs = (Long) seek.invoke(source, requestedUs);
                                     if (actualUs == requestedUs) {
-                                        periodInfo.set(incoming, updatedInfo);
-                                        updateOffset.invoke(incoming, chosenStartUs - actualUs);
-                                        if (seekFixtureRendererStartUs != Long.MIN_VALUE) {
-                                            delayedEntrancePeriod = incoming;
-                                            delayedEntranceSmartCandidate = seekSmart;
-                                            delayedEntrancePlayer = chain.getThisObject();
-                                            delayedEntranceUs = chosenStartUs;
+                                        try {
+                                            updateOffset.invoke(incoming, chosenStartUs - actualUs);
+                                            periodInfo.set(incoming, updatedInfo);
+                                        } catch (ReflectiveOperationException | RuntimeException failure) {
+                                            try {
+                                                updateOffset.invoke(incoming, oldOffsetUs);
+                                            } finally {
+                                                seek.invoke(source, oldStartUs);
+                                            }
+                                            throw failure;
                                         }
+                                        incomingPrerolls.remove(incoming);
+                                        appliedEntranceSeek = entrance;
                                         emit("tahoe-entrance-seek appliedUs=" + actualUs
                                                 + " nativeRendererStartUs=" + nativeStartUs
                                                 + " chosenRendererStartUs=" + chosenStartUs);
@@ -2771,6 +2764,7 @@ public final class TransitionDiagnostics extends XposedModule {
                                                         + " rendererUs=" + chosenStartUs);
                                     } else {
                                         long restoredUs = (Long) seek.invoke(source, oldStartUs);
+                                        if (restoredUs != oldStartUs) incomingPrerolls.remove(incoming);
                                         emit("tahoe-entrance-seek rejectedUs=" + actualUs
                                                 + " restoredUs=" + restoredUs);
                                     }
@@ -4232,8 +4226,6 @@ public final class TransitionDiagnostics extends XposedModule {
         cachedRendererIndex = rendererIndex;
         cachedAudioSinkField = audioSink;
         cachedTrackField = outputTrack;
-        cachedRenderersField = renderers;
-        cachedRendererIndexMethod = rendererIndex;
         hook(attach).setExceptionMode(ExceptionMode.PROTECTIVE).intercept(chain -> {
             Object result = chain.proceed();
             Object incoming = chain.getArg(1);
@@ -6664,13 +6656,6 @@ public final class TransitionDiagnostics extends XposedModule {
         return injectProcessor(current, value, component);
     }
 
-    /** Appends the proxy unless the same instance is already present. Returns the
-     *  resulting array length, or -1 when patching failed. */
-    private static int appendProcessor(java.lang.reflect.Field field, Object sink, Object proxy,
-                                       Class<?> processorInterface) {
-        return insertProcessor(field, sink, proxy, processorInterface, false);
-    }
-
     /** Inserts before the sink's SonicAudioProcessor for the integer chain so the
      *  DSP sees pre-stretch frames; the float chain has no Sonic, so append. */
     private static int insertProcessor(java.lang.reflect.Field field, Object sink, Object proxy,
@@ -6863,7 +6848,6 @@ public final class TransitionDiagnostics extends XposedModule {
     private volatile int lastPublishedRate;
     private boolean routeMonitorInstalled;
     private final WeakHashMap<Object, Object> armedTransitions = new WeakHashMap<>();
-    private final WeakHashMap<Object, SpeedArm> pendingSpeedArms = new WeakHashMap<>();
     /** Pairs whose module execution actually took ownership. Used only for
      *  diagnostics; the host composer is suppressed for every pair, exactly as
      *  in .235. */
@@ -6872,12 +6856,6 @@ public final class TransitionDiagnostics extends XposedModule {
         return ((long) lead << 32) ^ (follow & 0xffffffffL);
     }
 
-    /** Speed scheduling can only run once both tracks exist. When the incoming
-     *  track is not created at attach time, the request waits for its first
-     *  write instead of being disabled for the whole transition. */
-    private record SpeedArm(TahoeBeatMatchedPlan target, Object leadSink, Object incomingSink,
-                            long outgoingOffsetUs, TahoeDuration.ScheduleLane incomingLane,
-                            long incomingOffsetUs) {}
     private static final ThreadLocal<TahoeAudioProcessor> PENDING_PROCESSOR = new ThreadLocal<>();
 
     /** Watches output route changes. The next processor configure uses the new
@@ -7061,8 +7039,7 @@ public final class TransitionDiagnostics extends XposedModule {
     /** Independent arming entry: runs from the transition attach hook without
      *  relying on the legacy executor. Frames are the lanes' own output frames;
      *  the outgoing anchor is the lead's already-written frame count at
-     *  transition time 0, the incoming lane starts at zero. A failed plan build
-     *  disarms all lanes instead of leaving a half-applied fade. */
+     *  transition time 0, and the incoming lane starts at zero. */
     private void armProcessorTransition(Object control, Object outgoing, Object incoming,
                                         java.lang.reflect.Field renderersField, Method rendererIndex,
                                         java.lang.reflect.Field audioSinkField,
@@ -7124,7 +7101,6 @@ public final class TransitionDiagnostics extends XposedModule {
                     + " algorithm=" + plan.algorithm() + " style=" + plan.style()
                     + " lead=" + leadItemId + " follow=" + followItemId);
         }
-        synchronized (armedTransitions) { armedTransitions.put(control, incoming); }
         try {
             Object[] renderers = (Object[]) renderersField.get(control);
             if (renderers == null) {
@@ -7208,6 +7184,7 @@ public final class TransitionDiagnostics extends XposedModule {
             if (lead != null) {
                 LaneArm preArmed = armedLanes.get(lead);
                 if (preArmed != null && preArmed.lane() == 0
+                        && preArmed.holder() == outgoing && preArmed.rendererOffsetUs() == leadOffset
                         && (plan.dspRecipe27() == null || preArmed.plan() == plan)
                         && sameFrozenWindow(preArmed.plan(), plan)
                         && lead.outputRate() > 0) {
@@ -7217,8 +7194,7 @@ public final class TransitionDiagnostics extends XposedModule {
                     armLane(lead, plan, 0, leadOffset, outgoing, activeWindow, "immediate");
                 } else {
                     pendingLaneArms.put(lead,
-                            new PendingLaneArm(plan, 0, leadOffset, outgoing, activeWindow,
-                                    "deferred-configure"));
+                            new PendingLaneArm(plan, 0, outgoing, activeWindow));
                     emit("tahoe-lane-arm-deferred lane=outgoing serial=" + lead.serial()
                             + " reason=not-configured offsetUs=" + leadOffset);
                 }
@@ -7275,16 +7251,23 @@ public final class TransitionDiagnostics extends XposedModule {
                     armLane(follow, plan, 1, followOffset, incoming, activeWindow, "immediate");
                 } else {
                     pendingLaneArms.put(follow,
-                            new PendingLaneArm(plan, 1, followOffset, incoming, activeWindow,
-                                    "deferred-configure"));
+                            new PendingLaneArm(plan, 1, incoming, activeWindow));
                     emit("tahoe-lane-arm-deferred lane=incoming serial=" + follow.serial()
                             + " reason=not-configured offsetUs=" + followOffset);
                 }
             }
-            ARMED_WINDOWS.add(control);
+            synchronized (armedTransitions) { armedTransitions.put(control, incoming); }
         } catch (ReflectiveOperationException | RuntimeException failure) {
             emit("tahoe-lane-arm-skip reason=" + failure.getClass().getSimpleName());
         }
+    }
+
+    private void clearTransitionArms() {
+        pendingEntranceSeek = null;
+        appliedEntranceSeek = null;
+        incomingPrerolls.clear();
+        pendingLaneArms.clear();
+        armedLanes.clear();
     }
 
     /** True when the plan is the one the native window bridge already holds.
@@ -7318,8 +7301,8 @@ public final class TransitionDiagnostics extends XposedModule {
      *  song 5.67s still maps to the same renderer time, the lane just starts
      *  one window before it. The pre-roll block is before the timeline anchor
      *  and before the native fade-in, so its output is silent. */
-    private boolean preRollIncoming(TahoeTransitionPlan plan, Object holder, int rate,
-                                    double songStart, String source) {
+    private boolean preRollIncoming(Object holder, int rate, double songStart,
+                                    long rendererOffsetUs, String source) {
         if (holder == null || NATIVE_PERIOD_SOURCE == null || NATIVE_MEDIA_SEEK == null
                 || NATIVE_PERIOD_INFO == null || NATIVE_START_POSITION == null
                 || NATIVE_UPDATE_INFO_START == null) return false;
@@ -7337,25 +7320,36 @@ public final class TransitionDiagnostics extends XposedModule {
             if (media == null) return false;
             Object info = NATIVE_PERIOD_INFO.get(holder);
             long oldStartUs = NATIVE_START_POSITION.getLong(info);
+            IncomingPreroll previous = incomingPrerolls.get(holder);
+            boolean retune = previous != null && previous.songStartUs() == songStartUs
+                    && previous.startUs() == oldStartUs && previous.rendererOffsetUs() == rendererOffsetUs;
+            if (!retune && !TahoePreRoll.isEntranceAligned(oldStartUs, songStartUs)) {
+                emit("tahoe-entrance-preroll-skip reason=entrance-unaligned oldStartUs=" + oldStartUs
+                        + " songStartUs=" + songStartUs + " source=" + source);
+                return false;
+            }
             if (oldStartUs == seekUs) {
                 emit("tahoe-entrance-preroll-skip reason=already oldStartUs=" + oldStartUs
                         + " preRollUs=" + preRollUs + " source=" + source);
                 return true;
             }
-            // A reconfigure can change the lane's output rate after the first
-            // arm. The previous pre-roll was computed for the old rate, so an
-            // earlier oldStartUs is not necessarily "already correct": re-seek
-            // to the window length of the final rate before playback reaches
-            // the entrance. This avoids the reverse 48k -> 44.1k shortfall.
-            boolean retune = "reconfigure".equals(source);
+            // Reconfigure can retune a preroll previously applied to this holder.
+            Object updatedInfo = NATIVE_UPDATE_INFO_START.invoke(info, seekUs);
             long actualUs = (Long) NATIVE_MEDIA_SEEK.invoke(media, seekUs);
             if (actualUs != seekUs) {
                 long restoredUs = (Long) NATIVE_MEDIA_SEEK.invoke(media, oldStartUs);
+                if (restoredUs != oldStartUs) incomingPrerolls.remove(holder);
                 emit("tahoe-entrance-preroll-rejected appliedUs=" + actualUs
                         + " restoredUs=" + restoredUs + " source=" + source);
                 return false;
             }
-            NATIVE_PERIOD_INFO.set(holder, NATIVE_UPDATE_INFO_START.invoke(info, seekUs));
+            try {
+                NATIVE_PERIOD_INFO.set(holder, updatedInfo);
+            } catch (ReflectiveOperationException | RuntimeException failure) {
+                NATIVE_MEDIA_SEEK.invoke(media, oldStartUs);
+                throw failure;
+            }
+            incomingPrerolls.put(holder, new IncomingPreroll(songStartUs, seekUs, rendererOffsetUs));
             emit("tahoe-entrance-preroll " + (retune ? "retuned" : "applied")
                     + " oldStartUs=" + oldStartUs
                     + " appliedUs=" + seekUs + " prerollUs=" + preRollUs
@@ -7367,11 +7361,6 @@ public final class TransitionDiagnostics extends XposedModule {
             return false;
         }
     }
-
-    /** Arms one lane once its processor has a real sample rate. Called either
-     *  from prepareForCrossFade (already configured) or from
-     *  TahoeAudioProcessor.configure (the first configure for a new period). */
-    private volatile Method cachedRendererIndexMethod;
 
     /** Pre-arms the outgoing lane (lane 0) as soon as a BEAT_MATCHED or SMART
      *  plan is published, matching Apple SonicKit scheduling outgoing AU ramps
@@ -7386,7 +7375,7 @@ public final class TransitionDiagnostics extends XposedModule {
         Object control = placement.control();
         Object outgoing = placement.leadHolder();
         java.lang.reflect.Field rField = cachedRenderersField;
-        Method rIdx = cachedRendererIndexMethod;
+        Method rIdx = cachedRendererIndex;
         java.lang.reflect.Field sinkField = cachedAudioSinkField;
         java.lang.reflect.Field trkField = cachedTrackField;
         if (control == null || outgoing == null || rField == null || rIdx == null
@@ -7403,32 +7392,36 @@ public final class TransitionDiagnostics extends XposedModule {
             if (leadTrack != null && leadTrack.isOffloadedPlayback()) return;
             TahoeAudioProcessor lead = TahoeAudioProcessor.forOwner(leadRenderer);
             if (lead == null || lead.outputRate() <= 0) return;
+            long leadOffset = offset(outgoing);
             LaneArm existing = armedLanes.get(lead);
             if (existing != null && existing.lane() == 0
+                    && existing.holder() == outgoing && existing.rendererOffsetUs() == leadOffset
                     && (plan.dspRecipe27() == null || existing.plan() == plan)
                     && sameFrozenWindow(existing.plan(), plan)) {
                 return;
             }
             NativeWindow activeWindow;
             synchronized (NATIVE_WINDOWS) { activeWindow = NATIVE_WINDOWS.get(control); }
-            long leadOffset = offset(outgoing);
             armLane(lead, plan, 0, leadOffset, outgoing, activeWindow, "pre-arm");
         } catch (Throwable ignored) {
             // Best-effort pre-arm; normal armTransitionLanes remains the fallback.
         }
     }
 
+    /** Arms a configured processor during transition attach or a later configure callback. */
     private void armLane(TahoeAudioProcessor processor, TahoeTransitionPlan plan, int lane,
                          long rendererOffsetUs, Object holder, NativeWindow window, String source) {
         if (processor == null || plan == null) return;
         int rate = processor.outputRate();
         if (rate <= 0) return;
-        if (!"reconfigure".equals(source)) processor.resetTransitionFrames();
+        pendingLaneArms.remove(processor);
+        armedLanes.remove(processor);
         double songStart = lane == 0 ? plan.regions().outgoingStart() : plan.regions().incomingStart();
         long anchor = Math.max(0, Math.round(songStart * rate));
         TahoeLaneTimeline timeline = TahoeLanePlanBuilder.buildDsp(plan, lane, anchor, rate, songStart);
+        if (!"reconfigure".equals(source)) processor.resetTransitionFrames();
         boolean preRolled = lane == 1 && !plan.incomingRates().isEmpty()
-                && preRollIncoming(plan, holder, rate, songStart, source);
+                && preRollIncoming(holder, rate, songStart, rendererOffsetUs, source);
         processor.setRendererOffset(rendererOffsetUs);
         processor.setLane(lane);
         processor.clearEffectsForArm(lane);
@@ -7439,16 +7432,17 @@ public final class TransitionDiagnostics extends XposedModule {
             processor.setLeadPlannedSongStartSec(songStart);
         }
         if (lane == 1 && !plan.incomingRates().isEmpty()) {
-            processor.setTransitionOriginNs(activeBeatTransitionOriginNs, songStart);
+            EntranceSeek entrance = appliedEntranceSeek;
+            long originNs = entrance != null && entrance.holder() == holder ? entrance.originNs() : 0;
+            processor.setTransitionOriginNs(originNs, songStart);
         }
-        if (preRolled && !plan.incomingRates().isEmpty()) {
+        if (preRolled) {
             // Arm the pre-roll initial rate explicitly: the first block after
             // armLane+flush may run before the song/rate-plan lookup, and must
             // still start the stretcher to consume window-hop in the pre-roll.
             processor.setPlaybackRate(plan.incomingRates().get(0).startRate());
         }
         processor.setSongAnchor(songStart, processor.framesIn());
-        armedLanes.put(processor, new LaneArm(plan, lane, rendererOffsetUs, holder, window));
         if (window != null) {
             LaneCounter counter = WINDOW_LANE_COUNTERS.computeIfAbsent(
                     window, ignored -> new LaneCounter());
@@ -7480,6 +7474,7 @@ public final class TransitionDiagnostics extends XposedModule {
         } else if (timeline != null) {
             processor.armTimeline(timeline);
         }
+        armedLanes.put(processor, new LaneArm(plan, lane, rendererOffsetUs, holder, window));
         emit("tahoe-lane-arm lane=" + (lane == 0 ? "outgoing" : "incoming")
                 + " serial=" + processor.serial()
                 + " anchor=" + anchor
@@ -7502,22 +7497,19 @@ public final class TransitionDiagnostics extends XposedModule {
         }
         TahoeTransitionPlan plan;
         int lane;
-        long rendererOffsetUs;
         Object holder;
         NativeWindow window;
         String source;
         if (pending != null) {
             plan = pending.plan();
             lane = pending.lane();
-            rendererOffsetUs = pending.rendererOffsetUs();
             holder = pending.holder();
             window = pending.window();
-            source = pending.source();
+            source = "deferred-configure";
         } else if (armed != null) {
             if (!formatChanged) return;
             plan = armed.plan();
             lane = armed.lane();
-            rendererOffsetUs = armed.rendererOffsetUs();
             holder = armed.holder();
             window = armed.window();
             source = "reconfigure";
@@ -7525,13 +7517,13 @@ public final class TransitionDiagnostics extends XposedModule {
             return;
         }
         if (frozenPlan != plan && !planFromNativeWindow(plan)) {
-            synchronized (armedLanes) { armedLanes.remove(processor); }
+            if (pending == null) armedLanes.remove(processor, armed);
             emit("tahoe-lane-arm-skip reason=stale-plan lane="
                     + (lane == 0 ? "outgoing" : "incoming"));
             return;
         }
         try {
-            armLane(processor, plan, lane, rendererOffsetUs, holder, window, source);
+            armLane(processor, plan, lane, offset(holder), holder, window, source);
         } catch (RuntimeException failure) {
             emit("tahoe-lane-arm-skip reason=" + failure.getClass().getSimpleName()
                     + " lane=" + (lane == 0 ? "outgoing" : "incoming"));
