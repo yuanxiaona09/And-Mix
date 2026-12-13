@@ -378,12 +378,11 @@ public final class Core27Check {
         var repeatOn = new TahoeStyleCatalog27.ResolvedRamp("REMIX_FX", "remixfx_repeater_on",
                 10, 10, 0, 1, TahoeStyleCatalog27.Curve.LINEAR);
         var repeater = new TahoeDsp27(8000, List.of(sync, repeatOn, remixConstant("repeater_rate", 6)));
-        float[] history = new float[2 * 250];
-        for (int frame = 0; frame < 250; frame++) history[frame * 2] = frame / 250f;
-        repeater.processStereo(history, 0, 250, 9.9375, 2.0);
-        float[] repeated = new float[2 * 126];
-        repeater.processStereo(repeated, 0, 126, 10, 2.0);
-        if (repeated[0] != 0.5f || repeated[250] != 0.5f) {
+        float[] repeated = new float[2 * 251];
+        repeated[0] = 0.5f;
+        repeater.processStereo(repeated, 0, 251, 10, 2.0);
+        if (repeated[0] != 0.5f || repeated[248] != 0f
+                || repeated[250] != 0.5f || repeated[500] != 0.5f) {
             throw new AssertionError("Synced repeater must capture and wrap after 125 frames at 2x");
         }
     }
@@ -441,34 +440,70 @@ public final class Core27Check {
         delay.processStereo(echo, 0, 256, 0.3, 1.0);
         requireSilence(echo, "Delay must discard buffered audio on reset");
 
-        // At 120 BPM, rate 6 captures 1/16 of a beat (250 frames at 8 kHz).
-        int loopFrames = 250;
+        // At 120 BPM, rate 2 captures one beat (4000 frames at 8 kHz).
+        int loopFrames = sampleRate / 2;
+        int triggerFrame = 19;
+        double triggerSec = triggerFrame * (1.0 / sampleRate);
         var repeater = new TahoeDsp27(sampleRate, List.of(
-                new TahoeStyleCatalog27.ResolvedRamp("REMIX_FX", "remixfx_repeater_on", 1, 1, 0, 1, linear),
-                new TahoeStyleCatalog27.ResolvedRamp("REMIX_FX", "remixfx_repeater_rate", 0, 0, 6, 6, linear)));
-        float[] capture = new float[loopFrames * 2];
-        for (int frame = 0; frame < loopFrames; frame++) {
-            capture[frame * 2] = 0.25f + frame * 0.001f;
-            capture[frame * 2 + 1] = -capture[frame * 2];
+                new TahoeStyleCatalog27.ResolvedRamp("REMIX_FX", "remixfx_repeater_on",
+                        triggerSec, triggerSec, 0, 1, linear),
+                remixConstant("repeater_rate", 2)));
+        int playbackStart = triggerFrame + loopFrames;
+        int totalFrames = playbackStart + sampleRate * 3;
+        float[] pcm = new float[totalFrames * 2];
+        Arrays.fill(pcm, 0, triggerFrame * 2, -0.75f);
+        for (int frame = triggerFrame; frame < playbackStart; frame++) {
+            pcm[frame * 2] = 0.25f + (frame - triggerFrame) * 0.0001f;
+            pcm[frame * 2 + 1] = -pcm[frame * 2];
         }
-        repeater.processStereo(capture, 0, loopFrames, 0.0, 1.0);
-        // Repeat longer than the full capture ring while feeding different live samples.
-        int playbackFrames = sampleRate * 3;
-        float[] playback = new float[playbackFrames * 2];
-        Arrays.fill(playback, 0.9f);
-        repeater.processStereo(playback, 0, playbackFrames, 1.0, 1.0);
-        if (playback[0] != capture[0] || playback[1] != capture[1]) {
-            throw new AssertionError("Repeater fixture must start with the captured stereo loop");
+        Arrays.fill(pcm, playbackStart * 2, pcm.length, 0.9f);
+        float[] input = pcm.clone();
+        repeater.processStereo(pcm, 0, totalFrames, 0.0, 1.0);
+        for (int sample = 0; sample < playbackStart * 2; sample++) {
+            if (pcm[sample] != input[sample]) {
+                throw new AssertionError("Repeater must pass through the full first beat at sample " + sample);
+            }
         }
-        for (int i = loopFrames * 2; i < playback.length; i++) {
-            if (playback[i] != playback[i % (loopFrames * 2)]) {
-                throw new AssertionError("Live input changed the captured repeater loop at sample " + i);
+        for (int sample = playbackStart * 2; sample < pcm.length; sample++) {
+            int loopSample = (sample - playbackStart * 2) % (loopFrames * 2);
+            // The last 2 ms are spliced against the loop head.
+            if (loopSample < (loopFrames - 16) * 2 && pcm[sample] != input[triggerFrame * 2 + loopSample]) {
+                throw new AssertionError("Repeater must play the stereo phrase from its trigger at sample " + sample);
+            }
+            if (pcm[sample] != pcm[playbackStart * 2 + loopSample]) {
+                throw new AssertionError("Live input changed the captured repeater loop at sample " + sample);
             }
         }
         repeater.reset();
-        float[] afterReset = new float[loopFrames * 2];
-        repeater.processStereo(afterReset, 0, loopFrames, 1.0, 1.0);
+        float[] afterReset = new float[(loopFrames + 1) * 2];
+        repeater.processStereo(afterReset, 0, loopFrames + 1, 1.0, 1.0);
         requireSilence(afterReset, "Repeater must discard its captured loop on reset");
+
+        // Shorten a two-beat loop both during capture and during playback.
+        verifyRepeaterRateChange(sampleRate, loopFrames, loopFrames + 128, 0);
+        verifyRepeaterRateChange(sampleRate, loopFrames, loopFrames * 3 + 128, 128);
+    }
+
+    private static void verifyRepeaterRateChange(int sampleRate, int loopFrames, int changeFrame, int expectedPos) {
+        double changeSec = (double) changeFrame / sampleRate;
+        var repeater = new TahoeDsp27(sampleRate, List.of(remixConstant("repeater_on", 1),
+                new TahoeStyleCatalog27.ResolvedRamp("REMIX_FX", "remixfx_repeater_rate",
+                        changeSec, changeSec, 1, 2, TahoeStyleCatalog27.Curve.LINEAR)));
+        float[] initial = new float[changeFrame * 2];
+        initial[0] = 0.25f;
+        initial[1] = -0.125f;
+        initial[256] = 0.5f;
+        initial[257] = -0.375f;
+        initial[loopFrames * 2] = 0.75f;
+        repeater.processStereo(initial, 0, changeFrame, 0.0, 1.0);
+
+        float[] shortened = new float[(loopFrames + 1) * 2];
+        repeater.processStereo(shortened, 0, loopFrames + 1, changeSec, 1.0);
+        int wrap = (loopFrames - expectedPos) * 2;
+        if (shortened[0] != initial[expectedPos * 2] || shortened[1] != initial[expectedPos * 2 + 1]
+                || shortened[wrap] != 0.25f || shortened[wrap + 1] != -0.125f) {
+            throw new AssertionError("Shortened repeater must wrap within the captured phrase's first beat");
+        }
     }
 
     private static void requireSilence(float[] pcm, String message) {

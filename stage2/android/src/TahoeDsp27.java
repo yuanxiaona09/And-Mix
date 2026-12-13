@@ -60,12 +60,13 @@ final class TahoeDsp27 {
     // AURemixFX sub-modules
     private final Biquad rxFilterA = new Biquad();
     private final Biquad rxFilterB = new Biquad();
+    private final List<TahoeStyleCatalog27.ResolvedRamp> repeaterControls;
     private final float[] repBufL;
     private final float[] repBufR;
-    private int repWrite = 0;
+    private boolean repCapturing = false;
+    private int repCapturePos = 0;
     private boolean repActive = false;
     private int repLastRate = -1;
-    private int repLoopStart = 0;
     private int repLoopLen = 1;
     private int repLoopPos = 0;
 
@@ -103,6 +104,10 @@ final class TahoeDsp27 {
         this.lfoSync = this.ramps.stream()
                 .filter(ramp -> "remixfx_lfo_phase_sync".equals(ramp.parameterId()))
                 .findFirst().orElse(null);
+        this.repeaterControls = this.ramps.stream()
+                .filter(ramp -> "remixfx_repeater_on".equals(ramp.parameterId())
+                        || "remixfx_repeater_rate".equals(ramp.parameterId()))
+                .collect(java.util.stream.Collectors.toList());
 
         int maxDelaySamples = Math.max(2048, (int) Math.ceil(this.sampleRate * 2.5));
         if (hasAuxDelay) {
@@ -153,10 +158,10 @@ final class TahoeDsp27 {
         if (repBufL != null) {
             Arrays.fill(repBufL, 0f);
             Arrays.fill(repBufR, 0f);
-            repWrite = 0;
+            repCapturing = false;
+            repCapturePos = 0;
             repActive = false;
             repLastRate = -1;
-            repLoopStart = 0;
             repLoopLen = 1;
             repLoopPos = 0;
         }
@@ -237,8 +242,7 @@ final class TahoeDsp27 {
         // Configure RemixFX parameters for this sub-block
         double rxBpm = 120.0;
         boolean rxFaOn = false, rxFbOn = false;
-        boolean rxRepOn = false, rxGateOn = false, rxFlangeOn = false, rxDelayOn = false, rxRevOn = false;
-        int rxRepRate = 2;
+        boolean rxGateOn = false, rxFlangeOn = false, rxDelayOn = false, rxRevOn = false;
         float rxRepMix = 1.0f;
         int rxGateRate = 7;
         float rxGatePw = 0.5f, rxGateDepth = 0f, rxGateNoise = 0f, rxGateNoiseCut = 0.5f;
@@ -272,8 +276,6 @@ final class TahoeDsp27 {
                     rxFbOn = false;
                 }
             }
-            rxRepOn = eval("remixfx_repeater_on", songSec, 0.0) >= 0.5;
-            rxRepRate = (int) Math.round(eval("remixfx_repeater_rate", songSec, 2.0));
             rxRepMix = (float) clamp(eval("remixfx_repeater_mix", songSec, 1.0), 0.0, 1.0);
 
             rxGateOn = eval("remixfx_gater_on", songSec, 0.0) >= 0.5;
@@ -335,26 +337,6 @@ final class TahoeDsp27 {
             auxReverb.setDecay((float) (0.5 * (hfDecay + lfDecay)));
         }
 
-        // Repeater state transition
-        if (hasRemixFx && repBufL != null) {
-            if (rxRepOn) {
-                int clampedRate = Math.max(0, Math.min(REPEATER_BEATS.length - 1, rxRepRate));
-                if (!repActive || clampedRate != repLastRate) {
-                    double beats = REPEATER_BEATS[clampedRate];
-                    int len = Math.max(64, Math.min(repBufL.length - 4,
-                            (int) Math.round(beats * remixBeatFrames)));
-                    repLoopLen = len;
-                    repLoopStart = (repWrite - len + repBufL.length) % repBufL.length;
-                    repLoopPos = 0;
-                    repActive = true;
-                    repLastRate = clampedRate;
-                }
-            } else {
-                repActive = false;
-                repLastRate = -1;
-            }
-        }
-
         double gaterInc = 0.0;
         if (rxGateOn) {
             int idx = Math.max(0, Math.min(GATER_BEATS.length - 1, rxGateRate));
@@ -380,7 +362,7 @@ final class TahoeDsp27 {
         }
 
         float gateSmooth = 1.0f / Math.max(1.0f, sampleRate * 0.002f);
-        int xfadeSamples = Math.max(16, Math.min(repLoopLen / 4, (int) (sampleRate * 0.002)));
+        boolean hasRepeater = !repeaterControls.isEmpty();
 
         for (int i = 0; i < frames; i++) {
             float l = pcm[base + i * 2] * playerGain;
@@ -397,16 +379,24 @@ final class TahoeDsp27 {
                     r = rxFilterB.processR(r);
                 }
                 // Repeater capture + loop playback
-                if (repBufL != null) {
-                    if (repActive) {
-                        int readIdx = (repLoopStart + repLoopPos) % repBufL.length;
-                        float rl = repBufL[readIdx];
-                        float rr = repBufR[readIdx];
-                        // 2ms raised-cosine splice near loop wrap to guarantee zero clicks
+                if (hasRepeater) {
+                    updateRepeater(firstSongSec + i * songPerFrame, remixBeatFrames);
+                    if (repCapturing) {
+                        repBufL[repCapturePos] = l;
+                        repBufR[repCapturePos] = r;
+                        if (++repCapturePos >= repLoopLen) {
+                            repCapturing = false;
+                            repLoopPos = 0;
+                        }
+                    } else if (repActive) {
+                        float rl = repBufL[repLoopPos];
+                        float rr = repBufR[repLoopPos];
+                        // 2ms raised-cosine splice near loop wrap.
+                        int xfadeSamples = Math.min(repLoopLen / 4, (int) (sampleRate * 0.002));
                         int remain = repLoopLen - repLoopPos;
                         if (remain < xfadeSamples) {
-                            float w = (float) remain / xfadeSamples;
-                            int startIdx = (repLoopStart + (xfadeSamples - remain)) % repBufL.length;
+                            float w = (float) (0.5 - 0.5 * Math.cos(Math.PI * remain / xfadeSamples));
+                            int startIdx = xfadeSamples - remain;
                             rl = rl * w + repBufL[startIdx] * (1.0f - w);
                             rr = rr * w + repBufR[startIdx] * (1.0f - w);
                         }
@@ -414,12 +404,6 @@ final class TahoeDsp27 {
                         if (repLoopPos >= repLoopLen) repLoopPos = 0;
                         l = l * (1.0f - rxRepMix) + rl * rxRepMix;
                         r = r * (1.0f - rxRepMix) + rr * rxRepMix;
-                    } else {
-                        // Keep the captured history intact while the loop plays.
-                        repBufL[repWrite] = l;
-                        repBufR[repWrite] = r;
-                        repWrite++;
-                        if (repWrite >= repBufL.length) repWrite = 0;
                     }
                 }
                 // Gater
@@ -522,6 +506,32 @@ final class TahoeDsp27 {
             pcm[base + i * 2] = l * outGain;
             pcm[base + i * 2 + 1] = r * outGain;
         }
+    }
+
+    private void updateRepeater(double songSec, double remixBeatFrames) {
+        if (TahoeStyleCatalog27.evaluateParameter(repeaterControls, "remixfx_repeater_on", songSec, 0.0) < 0.5) {
+            repActive = false;
+            repCapturing = false;
+            return;
+        }
+
+        double rate = TahoeStyleCatalog27.evaluateParameter(repeaterControls, "remixfx_repeater_rate", songSec, 2.0);
+        int clampedRate = (int) Math.round(clamp(rate, 0, REPEATER_BEATS.length - 1));
+        if (repActive && clampedRate == repLastRate) return;
+
+        repLoopLen = (int) Math.max(1, Math.min(repBufL.length,
+                Math.round(REPEATER_BEATS[clampedRate] * remixBeatFrames)));
+        if (!repActive) {
+            repCapturePos = 0;
+            repLoopPos = 0;
+        } else {
+            repLoopPos %= repLoopLen;
+            if (repCapturing && repCapturePos >= repLoopLen) repLoopPos = 0;
+        }
+        // A longer loop can finish capturing past the existing phrase prefix.
+        repCapturing = repCapturePos < repLoopLen;
+        repActive = true;
+        repLastRate = clampedRate;
     }
 
     private double eval(String paramId, double songSec, double fallback) {
