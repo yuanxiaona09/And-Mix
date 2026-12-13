@@ -377,7 +377,7 @@ final class TahoePlanner27 {
                                 leadPlanningSec, followPlanningSec)) continue;
                         if (leadLoudnessMap != null
                                 && !TahoeSmartCrossFade.evaluateOutgoingLoudnessGate(
-                                        leadLoudnessMap, effOut.start(), effOut.end()).pass()) {
+                                        leadLoudnessMap, outCand.start(), outCand.end()).pass()) {
                             continue;
                         }
 
