@@ -18,7 +18,7 @@ import java.util.WeakHashMap;
 import java.util.function.Consumer;
 
 /** Injects a native "AutoMix" category row at the top of Apple Music's Compose
- *  Settings screen (7.0.3 build 1626 and 7.1.0-beta build 1629). Uses its own
+ *  Settings screen (7.0.3 build 1626, 7.1.0-beta build 1629/1631, and 7.1.0 build 1635). Uses its own
  *  InvocationHandler identity so it coexists cleanly with AM++'s "AM++" entry. */
 final class HostSettingsEntry {
 
@@ -39,7 +39,12 @@ final class HostSettingsEntry {
             String composerClassName;
             String artworkClassName;
             String callbackClassName;
-            if (build == 1631L) {
+            if (build == 1635L) {
+                viewModelMethodName = "C1";
+                composerClassName = "m94";
+                artworkClassName = "kig";
+                callbackClassName = "ao8";
+            } else if (build == 1631L) {
                 viewModelMethodName = "C1";
                 composerClassName = "r94";
                 artworkClassName = "fjg";

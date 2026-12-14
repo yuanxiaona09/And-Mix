@@ -218,7 +218,7 @@ public final class TransitionDiagnostics extends XposedModule {
             String analysisHolderClass,
             String analysisRequestSourceClass,
             String analysisContinuationClass) {
-        static final String SUPPORTED_BUILDS = "1626,1629,1631";
+        static final String SUPPORTED_BUILDS = "1626,1629,1631,1635";
 
         static final HostSymbols BUILD_1626 = new HostSymbols(
                 1626L, "7.0.3",
@@ -244,10 +244,19 @@ public final class TransitionDiagnostics extends XposedModule {
                 "t2j", "s8a", "aba", "jca", "h", "gba",
                 "xf1", "w5k", "fx4");
 
+        static final HostSymbols BUILD_1635 = new HostSymbols(
+                1635L, "7.1.0",
+                "l9h", "jze", "qwh", "lzh", "lzh$a", "ozh", "rt2",
+                "b", "d", "I", "g", "j",
+                "c2j", "q2j", "l", "pb9", "c", "w8a", "i46", "hk5",
+                "t2j", "w8a", "eba", "nca", "h", "kba",
+                "vf1", "n6k", "dx4");
+
         static HostSymbols forBuild(long versionCode) {
             if (versionCode == BUILD_1626.build) return BUILD_1626;
             if (versionCode == BUILD_1629.build) return BUILD_1629;
             if (versionCode == BUILD_1631.build) return BUILD_1631;
+            if (versionCode == BUILD_1635.build) return BUILD_1635;
             return null;
         }
     }
@@ -6730,9 +6739,10 @@ public final class TransitionDiagnostics extends XposedModule {
         }
         boolean localClockReady = false;
         try {
-            String owner = sym.build() == 1631L ? "b7c"
-                    : (sym.build() == 1629L ? "z5c" : "com.apple.android.music.ttml.f");
-            String fieldName = (sym.build() == 1631L || sym.build() == 1629L) ? "d" : "e";
+            String owner = sym.build() == 1635L ? "f6c"
+                    : (sym.build() == 1631L ? "b7c"
+                    : (sym.build() == 1629L ? "z5c" : "com.apple.android.music.ttml.f"));
+            String fieldName = (sym.build() == 1635L || sym.build() == 1631L || sym.build() == 1629L) ? "d" : "e";
             Class.forName(owner, false, loader).getDeclaredField(fieldName);
             localClockReady = true;
         } catch (Throwable ignored) {
@@ -6756,11 +6766,13 @@ public final class TransitionDiagnostics extends XposedModule {
     private void installLocalClockBridge(ClassLoader loader, HostSymbols sym) {
         try {
             long build = sym.build();
-            String controllerClassName = build == 1631L ? "s1d" : (build == 1629L ? "b0d" : "J4.B");
-            String routeExtrasName = (build == 1631L || build == 1629L) ? "j0" : "g";
-            String clockOwnerName = build == 1631L ? "b7c"
-                    : (build == 1629L ? "z5c" : "com.apple.android.music.ttml.f");
-            String clockFieldName = (build == 1631L || build == 1629L) ? "d" : "e";
+            String controllerClassName = build == 1635L ? "d1d"
+                    : (build == 1631L ? "s1d" : (build == 1629L ? "b0d" : "J4.B"));
+            String routeExtrasName = (build == 1635L || build == 1631L || build == 1629L) ? "j0" : "g";
+            String clockOwnerName = build == 1635L ? "f6c"
+                    : (build == 1631L ? "b7c"
+                    : (build == 1629L ? "z5c" : "com.apple.android.music.ttml.f"));
+            String clockFieldName = (build == 1635L || build == 1631L || build == 1629L) ? "d" : "e";
 
             Class<?> controllerClass = Class.forName(controllerClassName, false, loader);
             Method getCurrentPosition = controllerClass.getDeclaredMethod("getCurrentPosition");
