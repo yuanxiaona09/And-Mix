@@ -536,9 +536,19 @@ final class TahoeDuration {
             // in the same song-time base: windowFor adds it to the outgoing
             // song start. Mapping through transitionTimeAtSongTime would
             // compress it by the beat rate and land the fade early/late.
-            double laneOffset = lane.transitionStart();
-            double start = laneOffset + (effect.start() - lane.songStart());
-            double end = laneOffset + (effect.end() - lane.songStart());
+            double start;
+            double end;
+            if (effect.lane() == 1 && schedule.outgoing().steps() > 0) {
+                double tStart = lane.transitionTimeAtSongTime(effect.start());
+                double tEnd = lane.transitionTimeAtSongTime(effect.end());
+                var outLane = schedule.outgoing();
+                start = outLane.songTimeAtTransitionTime(tStart) - outLane.songStart();
+                end = outLane.songTimeAtTransitionTime(tEnd) - outLane.songStart();
+            } else {
+                double laneOffset = lane.transitionStart();
+                start = laneOffset + (effect.start() - lane.songStart());
+                end = laneOffset + (effect.end() - lane.songStart());
+            }
             if (!Double.isFinite(start) || !Double.isFinite(end) || end <= start) continue;
             float first = (float) effect.first();
             float last = (float) effect.last();

@@ -155,17 +155,21 @@ public final class TahoeNativeWindowBridgeCheck {
                 "outgoing song delta " + gains.get(0).start());
         require(Math.abs(gains.get(0).end() - 12.16) < 1e-9,
                 "outgoing song end " + gains.get(0).end());
-        require(Math.abs(gains.get(1).start() - 0.372) < 1e-9,
-                "incoming pivot " + gains.get(1).start());
-        require(Math.abs(gains.get(1).end() - 0.672) < 1e-9,
+        double expectedInStart = 0.372 * (12.16 / 10.67);
+        double expectedInEnd = (0.372 + 0.3 * (11.74 / 10.67)) * (12.16 / 10.67);
+        require(Math.abs(gains.get(1).start() - expectedInStart) < 1e-9,
+                "incoming song delta " + gains.get(1).start());
+        require(Math.abs(gains.get(1).end() - expectedInEnd) < 1e-9,
                 "incoming song end " + gains.get(1).end());
         var plan = planRanges(TahoePolicySelector.Algorithm.BEAT_MATCHED, 8,
                 198.26, 210.42, 5.67, 16.34, gains);
         var w = TahoeNativeWindowBridge.windowFor(plan);
         require(w.outStartUs() == 210_120_000, "song-time out start " + w.outStartUs());
         require(w.outDurationUs() == 300_000, "song-time out duration " + w.outDurationUs());
-        require(w.inStartUs() == 198_632_000, "song-time in start " + w.inStartUs());
-        require(w.inDurationUs() == 300_000, "song-time in duration " + w.inDurationUs());
+        require(w.inStartUs() == Math.round((198.26 + expectedInStart) * 1_000_000),
+                "song-time in start " + w.inStartUs());
+        require(w.inDurationUs() == Math.round((expectedInEnd - expectedInStart) * 1_000_000),
+                "song-time in duration " + w.inDurationUs());
     }
 
     private static void beatTwelveDelayedEntrance() {
@@ -193,6 +197,18 @@ public final class TahoeNativeWindowBridgeCheck {
             require(Math.abs(outgoing.songTimeAtTransitionTime(outgoing.transitionTimeAtSongTime(song)) - song)
                     < 1e-9, "schedule round trip at " + song);
         }
+
+        var probe = new TahoeDuration.ScheduleProbe(0, outgoing, incoming);
+        double inGainStart = 11.53 + (34.12 - 11.53) * 0.25;
+        var gains = TahoeDuration.projectStyleEightGain(List.of(
+                new TahoeDuration.StyleEightEffect(1, 0, 0, inGainStart, inGainStart + 0.3, 0.0, 1.0)), probe);
+        require(gains.size() == 1, "style 12 incoming gain");
+        double expectedSong = outgoing.songTimeAtTransitionTime(incoming.transitionTimeAtSongTime(inGainStart));
+        var gainBeat = new TahoeBeatMatchedPlan(12, 1, 2, 136_990_000, 11_530_000, 34_120_000,
+                outgoing, incoming, gains, List.of(), TahoeStepSchedule.steppedRamps(outgoing), List.of());
+        var gainWindow = TahoeNativeWindowBridge.windowFor(TahoeTransitionPlan.beat(gainBeat, null, null));
+        require(gainWindow.inStartUs() == Math.round(expectedSong * 1_000_000),
+                "style 12 incoming gain start " + gainWindow.inStartUs());
     }
 
     private static void deadAir() {

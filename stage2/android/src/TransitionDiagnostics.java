@@ -7241,12 +7241,17 @@ public final class TransitionDiagnostics extends XposedModule {
                     if (lead != null && lead.leadStartOutFrame() >= 0 && lead.outputRate() > 0) {
                         long exactStart = Math.round(lead.leadStartOutFrame()
                                 * (double) leadTrackRate / lead.outputRate());
-                        if (Math.abs(exactStart - estLeadStartFrame) < leadTrackRate) {
+                        long maxDrift = plan.offset() > 1e-3 ? 3L * leadTrackRate : leadTrackRate;
+                        if (Math.abs(exactStart - estLeadStartFrame) < maxDrift) {
                             leadStartFrame = exactStart;
                             leadOffsetFrames = exactStart - anchor;
                             anchorSource = "exact";
                         }
                     }
+                    long planOffsetFrames = plan.offset() > 1e-3
+                            ? Math.round(plan.offset() * leadTrackRate) : 0L;
+                    leadStartFrame += planOffsetFrames;
+                    leadOffsetFrames = leadStartFrame - anchor;
                     follow.setLeadTrackAnchor(leadTrack, leadStartFrame, leadTrackRate);
                     exclusiveOutput.onTransitionArmed(leadTrack, leadOffsetFrames, 0);
                     emit("tahoe-lead-anchor anchor=" + anchor

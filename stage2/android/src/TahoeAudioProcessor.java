@@ -154,9 +154,10 @@ public final class TahoeAudioProcessor implements InvocationHandler {
         for (TahoeAudioProcessor processor : live()) {
             TahoeLaneDsp stage = processor.dsp;
             if (stage != null) {
-                stage.reset();
                 if (processor.holdsSmartTail()) {
+                    stage.reset();
                     processor.clearEffects(true, false, false);
+                    processor.resetGraphBypass();
                     processor.emit("tahoe-smart-tail-arm serial=" + processor.serial
                             + " endFrame=" + processor.smart.endFrame()
                             + " tailEndFrame=" + processor.smart.tailEndFrame());
@@ -165,15 +166,18 @@ public final class TahoeAudioProcessor implements InvocationHandler {
                     processor.emit("tahoe-pitch-tail-arm serial=" + processor.serial
                             + " rate=" + processor.playbackRate);
                 } else if (processor.keepsUnityPitch()) {
+                    stage.reset();
                     processor.clearEffects(false, true, false);
+                    processor.resetGraphBypass();
                     processor.emit("tahoe-module-pitch-unity serial=" + processor.serial
                             + " inputFrames=" + processor.pitch.inputFrames()
                             + " outputFrames=" + processor.pitch.outputFrames()
                             + " rate=" + processor.playbackRate + " reason=disarm-hold");
                 } else {
+                    stage.reset();
                     processor.clearEffects(false, false, false);
+                    processor.resetGraphBypass();
                 }
-                processor.resetGraphBypass();
                 count++;
             }
         }
@@ -741,6 +745,8 @@ public final class TahoeAudioProcessor implements InvocationHandler {
                               boolean keepLeadAnchor) {
         if (!keepSmartTail) {
             smart = null;
+        }
+        if (!keepSmartTail && !keepRatePlan) {
             dsp27Arm = null;
             dsp27ActiveFrames = 0L;
         }
@@ -1207,6 +1213,11 @@ public final class TahoeAudioProcessor implements InvocationHandler {
                         rate = 1.0;
                         stopPitchAtUnity = false;
                         pitchDrainDeadlineMs = 0;
+                        TahoeLaneDsp tailDsp = dsp;
+                        if (tailDsp != null) tailDsp.reset();
+                        dsp27Arm = null;
+                        dsp27ActiveFrames = 0L;
+                        resetGraphBypass();
                     }
                     if (pitch != null) {
                         float[] stretched;
