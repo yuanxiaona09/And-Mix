@@ -7234,8 +7234,18 @@ public final class TransitionDiagnostics extends XposedModule {
                     double leadPitchLatSec = lead != null ? lead.pitchLatencySec() : 0.0;
                     double leadAnchorSong = Double.isFinite(leadNowSong)
                             ? (leadNowSong - pendingSec - leadPitchLatSec) : Double.NaN;
-                    long estLeadOffsetFrames = Double.isFinite(leadAnchorSong)
-                            ? Math.round((plan.regions().outgoingStart() - leadAnchorSong) * leadTrackRate)
+                    double estLeadOffsetSec = Double.NaN;
+                    if (Double.isFinite(leadAnchorSong)) {
+                        double outStart = plan.regions().outgoingStart();
+                        if (leadAnchorSong > outStart && !plan.outgoingRates().isEmpty()) {
+                            estLeadOffsetSec = -TahoeBeatRatePlan.of(plan.outgoingRates())
+                                    .durationFor(outStart, leadAnchorSong);
+                        } else {
+                            estLeadOffsetSec = outStart - leadAnchorSong;
+                        }
+                    }
+                    long estLeadOffsetFrames = Double.isFinite(estLeadOffsetSec)
+                            ? Math.round(estLeadOffsetSec * leadTrackRate)
                             : 0L;
                     long estLeadStartFrame = anchor + estLeadOffsetFrames;
                     long leadStartFrame = estLeadStartFrame;
@@ -7244,8 +7254,7 @@ public final class TransitionDiagnostics extends XposedModule {
                     if (lead != null && lead.leadStartOutFrame() >= 0 && lead.outputRate() > 0) {
                         long exactStart = Math.round(lead.leadStartOutFrame()
                                 * (double) leadTrackRate / lead.outputRate());
-                        long maxDrift = plan.offset() > 1e-3 ? 3L * leadTrackRate : leadTrackRate;
-                        if (Math.abs(exactStart - estLeadStartFrame) < maxDrift) {
+                        if (Math.abs(exactStart - estLeadStartFrame) < leadTrackRate) {
                             leadStartFrame = exactStart;
                             leadOffsetFrames = exactStart - anchor;
                             anchorSource = "exact";

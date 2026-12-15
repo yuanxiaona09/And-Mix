@@ -140,15 +140,7 @@ final class TahoeLanePlanBuilder {
     private static double sampleGain(List<TahoeDuration.StyleEightEffect> effects, double song) {
         double value = 1.0;
         for (var effect : effects) {
-            if (effect.curve() == 0) {
-                if (song <= effect.start()) value = effect.first();
-                else if (song >= effect.end()) value = effect.last();
-                else value = effect.first()
-                        + (song - effect.start()) / (effect.end() - effect.start())
-                        * (effect.last() - effect.first());
-            } else {
-                value = effect.valueAtSongTime(song);
-            }
+            value = effect.valueAtSongTime(song);
         }
         return value;
     }

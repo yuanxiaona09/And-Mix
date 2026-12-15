@@ -39,7 +39,7 @@ final class TahoeNativeWindowBridge {
                         && plan.dspRecipe27() == null
                         && hasLaneEffect(plan, 1, 0)) {
                     inStart = secondTrackOffset;
-                    inDuration = 0.05;
+                    inDuration = Math.max(0.001, windowEnd - secondTrackOffset);
                 } else {
                     inStart = windowStart + in.start();
                     inDuration = Math.max(0.001, in.end() - in.start());
@@ -80,10 +80,14 @@ final class TahoeNativeWindowBridge {
 
     static float gain(TahoeTransitionPlan plan, int lane, double songDelta,
                       boolean smartTailHeld, boolean dsp27Armed, boolean beatDspGainArmed) {
-        if (beatDspGainArmed && plan != null && plan.dspRecipe27() == null
+        if (plan != null && plan.dspRecipe27() == null
                 && plan.algorithm() == TahoePolicySelector.Algorithm.BEAT_MATCHED
                 && (lane == 0 || lane == 1)) {
-            return 1f;
+            if (beatDspGainArmed) return 1f;
+            if (lane == 1 && hasLaneEffect(plan, 1, 0)) {
+                TahoeDuration.StyleEightGain g = laneGain(plan, 1);
+                if (g != null) return clamp(g.atTransitionTime(songDelta));
+            }
         }
         return gain(plan, lane, songDelta, smartTailHeld, dsp27Armed);
     }
