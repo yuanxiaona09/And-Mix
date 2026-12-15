@@ -67,6 +67,10 @@ final class TahoeBeatRatePlan {
         return new TahoeBeatRatePlan(s, e, f, t);
     }
 
+    double endSong() {
+        return end.length == 0 ? Double.NaN : end[end.length - 1];
+    }
+
     boolean constant() {
         return start.length == 0;
     }

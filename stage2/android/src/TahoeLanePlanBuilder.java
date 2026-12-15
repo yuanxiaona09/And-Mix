@@ -46,16 +46,19 @@ final class TahoeLanePlanBuilder {
                 || anchorFrame < 0 || !Double.isFinite(songAtAnchor)) {
             return null;
         }
+        List<TahoeDuration.StyleEightEffect> gainEffects = new ArrayList<>();
         List<TahoeDuration.StyleEightEffect> lowPass = new ArrayList<>();
         List<TahoeDuration.StyleEightEffect> highPass = new ArrayList<>();
         for (var effect : plan.effects()) {
             if (effect.lane() != lane) continue;
-            if (effect.kind() == 1) lowPass.add(effect);
+            if (effect.kind() == 0) gainEffects.add(effect);
+            else if (effect.kind() == 1) lowPass.add(effect);
             else if (effect.kind() == 2) highPass.add(effect);
         }
-        if (lowPass.isEmpty() && highPass.isEmpty()) return null;
+        if (gainEffects.isEmpty() && lowPass.isEmpty() && highPass.isEmpty()) return null;
 
         double endSong = songAtAnchor;
+        for (var effect : gainEffects) endSong = Math.max(endSong, effect.end());
         for (var effect : lowPass) endSong = Math.max(endSong, effect.end());
         for (var effect : highPass) endSong = Math.max(endSong, effect.end());
         long songSpanFrames = Math.max(1L, (long) Math.ceil((endSong - songAtAnchor) * outputRate));
@@ -65,12 +68,14 @@ final class TahoeLanePlanBuilder {
         List<TahoeLaneTimeline.Key> keys = new ArrayList<>();
         for (long frame = anchorFrame; frame < endFrame; frame += step) {
             double song = songAtAnchor + (frame - anchorFrame) / (double) outputRate;
-            keys.add(new TahoeLaneTimeline.Key(frame, 1,
+            double g = gainEffects.isEmpty() ? 1.0 : sampleGain(gainEffects, song);
+            keys.add(new TahoeLaneTimeline.Key(frame, g,
                     sample(lowPass, song, 1), sample(highPass, song, 2)));
         }
         // 25G83 holds the final automation value when the placement ends;
         // bypass happens on fade-reset (bypa=1), not by ramping early.
-        keys.add(new TahoeLaneTimeline.Key(endFrame, 1,
+        double endGain = gainEffects.isEmpty() ? 1.0 : sampleGain(gainEffects, endSong);
+        keys.add(new TahoeLaneTimeline.Key(endFrame, endGain,
                 sample(lowPass, endSong, 1), sample(highPass, endSong, 2)));
         return TahoeLaneTimeline.of(keys);
     }
@@ -130,6 +135,22 @@ final class TahoeLanePlanBuilder {
         double value = gain == null ? 1 : gain.atTransitionTime(transition);
         return new TahoeLaneTimeline.Key(frame, value,
                 sample(lowPass, song, 1), sample(highPass, song, 2));
+    }
+
+    private static double sampleGain(List<TahoeDuration.StyleEightEffect> effects, double song) {
+        double value = 1.0;
+        for (var effect : effects) {
+            if (effect.curve() == 0) {
+                if (song <= effect.start()) value = effect.first();
+                else if (song >= effect.end()) value = effect.last();
+                else value = effect.first()
+                        + (song - effect.start()) / (effect.end() - effect.start())
+                        * (effect.last() - effect.first());
+            } else {
+                value = effect.valueAtSongTime(song);
+            }
+        }
+        return value;
     }
 
     private static double sample(List<TahoeDuration.StyleEightEffect> effects, double song, int kind) {

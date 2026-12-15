@@ -172,6 +172,10 @@ final class TahoeLaneDsp {
         return activeFrames;
     }
 
+    boolean hasTimeline() {
+        return timeline != null;
+    }
+
     /** True when the armed timeline covers this song frame. */
     boolean hit(long frame) {
         TahoeLaneTimeline active = timeline;
@@ -201,6 +205,10 @@ final class TahoeLaneDsp {
         while (offset < frames) {
             int sub = Math.min(step, frames - offset);
             long subSongFrames = Math.max(1L, Math.round(sub * rateScale));
+            if (position == 0 && offset == 0 && timeline != null) {
+                double g0 = timeline.at(Math.round(timelineAt)).gain();
+                currentGain = (float) Math.max(0, Math.min(4, g0));
+            }
             applyTimeline(Math.round(timelineAt), (int) subSongFrames);
             applyRequests();
             boolean filtering = lowPass.active() || highPass.active();

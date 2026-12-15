@@ -1226,11 +1226,13 @@ public final class TransitionDiagnostics extends XposedModule {
     /** Selects the host renderer gain for the current outgoing song second. */
     private float transitionGain(NativeWindow window, int lane, double songDelta, Object renderer) {
         TahoeTransitionPlan plan = window.plan();
-        TahoeAudioProcessor processor = plan.dspRecipe27() == null || renderer == null
-                ? null : TahoeAudioProcessor.forOwner(renderer);
-        boolean dsp27Armed = processor != null && processor.isDsp27Armed(plan, lane);
+        TahoeAudioProcessor processor = renderer == null ? null : TahoeAudioProcessor.forOwner(renderer);
+        boolean dsp27Armed = processor != null && plan.dspRecipe27() != null
+                && processor.isDsp27Armed(plan, lane);
+        boolean beatDspGainArmed = processor != null
+                && processor.isBeatDspGainArmed(plan, lane);
         return TahoeNativeWindowBridge.gain(plan, lane, songDelta,
-                TahoeAudioProcessor.smartTailReleaseHeld(), dsp27Armed);
+                TahoeAudioProcessor.smartTailReleaseHeld(), dsp27Armed, beatDspGainArmed);
     }
 
     private void emitTransitionSummary(Object control, NativeWindow window, String reason) {
@@ -4263,15 +4265,16 @@ public final class TransitionDiagnostics extends XposedModule {
                                 double songDelta = leadUs / 1_000_000.0
                                         - window.plan().regions().outgoingStart();
                                 int lane = incoming ? 1 : 0;
-                                boolean hasDspRecipe27 = window.plan().dspRecipe27() != null;
-                                float gain = hasDspRecipe27 ? Float.NaN
+                                boolean needsProcessorGain = window.plan().dspRecipe27() != null
+                                        || window.plan().algorithm() == TahoePolicySelector.Algorithm.BEAT_MATCHED;
+                                float gain = needsProcessorGain ? Float.NaN
                                         : transitionGain(window, lane, songDelta, null);
-                                if (hasDspRecipe27 || Float.isFinite(gain)) {
+                                if (needsProcessorGain || Float.isFinite(gain)) {
                                     Object[] array = (Object[]) renderers.get(control);
                                     int index = (Integer) rendererIndex.invoke(holder);
                                     if (index >= 0 && index < array.length
                                             && renderer.isInstance(array[index])) {
-                                        if (hasDspRecipe27) {
+                                        if (needsProcessorGain) {
                                             gain = transitionGain(window, lane, songDelta, array[index]);
                                             if (!Float.isFinite(gain)) return chain.proceed();
                                         }

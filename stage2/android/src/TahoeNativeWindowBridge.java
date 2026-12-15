@@ -35,8 +35,15 @@ final class TahoeNativeWindowBridge {
                 outDuration = Math.max(0.001, out.end() - out.start());
             }
             if (in != null) {
-                inStart = windowStart + in.start();
-                inDuration = Math.max(0.001, in.end() - in.start());
+                if (plan.algorithm() == TahoePolicySelector.Algorithm.BEAT_MATCHED
+                        && plan.dspRecipe27() == null
+                        && hasLaneEffect(plan, 1, 0)) {
+                    inStart = secondTrackOffset;
+                    inDuration = 0.05;
+                } else {
+                    inStart = windowStart + in.start();
+                    inDuration = Math.max(0.001, in.end() - in.start());
+                }
             }
         } else if (plan.algorithm() == TahoePolicySelector.Algorithm.SMART) {
             TahoeDuration.SmartAutomation in = smartGain(plan);
@@ -69,6 +76,16 @@ final class TahoeNativeWindowBridge {
     static float gain(TahoeTransitionPlan plan, int lane, double songDelta,
                       boolean smartTailHeld) {
         return gain(plan, lane, songDelta, smartTailHeld, false);
+    }
+
+    static float gain(TahoeTransitionPlan plan, int lane, double songDelta,
+                      boolean smartTailHeld, boolean dsp27Armed, boolean beatDspGainArmed) {
+        if (beatDspGainArmed && plan != null && plan.dspRecipe27() == null
+                && plan.algorithm() == TahoePolicySelector.Algorithm.BEAT_MATCHED
+                && (lane == 0 || lane == 1)) {
+            return 1f;
+        }
+        return gain(plan, lane, songDelta, smartTailHeld, dsp27Armed);
     }
 
     static float gain(TahoeTransitionPlan plan, int lane, double songDelta,
@@ -106,6 +123,13 @@ final class TahoeNativeWindowBridge {
         double x = span <= 0 ? 1 : (songDelta - start) / span;
         x = Math.max(0, Math.min(1, x));
         return clamp(gain.first() + (gain.last() - gain.first()) * x);
+    }
+
+    private static boolean hasLaneEffect(TahoeTransitionPlan plan, int lane, int kind) {
+        for (var effect : plan.effects()) {
+            if (effect.lane() == lane && effect.kind() == kind) return true;
+        }
+        return false;
     }
 
     static TahoeDuration.StyleEightGain laneGain(TahoeTransitionPlan plan, int lane) {

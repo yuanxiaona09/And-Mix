@@ -722,6 +722,13 @@ public final class TahoeAudioProcessor implements InvocationHandler {
         return arm != null && arm.plan() == plan && arm.lane() == lane && canProcessDsp27();
     }
 
+    boolean isBeatDspGainArmed(TahoeTransitionPlan plan, int targetLane) {
+        return plan != null && plan.dspRecipe27() == null
+                && plan.algorithm() == TahoePolicySelector.Algorithm.BEAT_MATCHED
+                && this.lane == targetLane && !graphBypass.bypassed()
+                && dsp != null && dsp.hasTimeline();
+    }
+
     private boolean canProcessDsp27() {
         return active && channels == 2 && !graphBypass.bypassed();
     }
@@ -1198,8 +1205,11 @@ public final class TahoeAudioProcessor implements InvocationHandler {
                             rate = 1.0;
                         }
                     }
+                    boolean pastPlanEnd = ratePlan != null && Double.isFinite(song)
+                            && Double.isFinite(ratePlan.endSong()) && song >= ratePlan.endSong();
                     if (stopPitchAtUnity && pitch != null
                             && (Math.abs(rate - 1.0) < 1e-4
+                                || pastPlanEnd
                                 || android.os.SystemClock.elapsedRealtime() >= pitchDrainDeadlineMs)) {
                         emit("tahoe-module-pitch-unity serial=" + serial
                                 + " inputFrames=" + pitch.inputFrames()
