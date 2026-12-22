@@ -38,8 +38,10 @@ final class TahoeNativeWindowBridge {
                 if (plan.algorithm() == TahoePolicySelector.Algorithm.BEAT_MATCHED
                         && plan.dspRecipe27() == null
                         && hasLaneEffect(plan, 1, 0)) {
+                    double outEnd = out != null ? windowStart + out.end() : windowEnd;
+                    double inEnd = Math.min(windowEnd, outEnd);
                     inStart = secondTrackOffset;
-                    inDuration = Math.max(0.001, windowEnd - secondTrackOffset);
+                    inDuration = Math.max(0.001, inEnd - secondTrackOffset);
                 } else {
                     inStart = windowStart + in.start();
                     inDuration = Math.max(0.001, in.end() - in.start());

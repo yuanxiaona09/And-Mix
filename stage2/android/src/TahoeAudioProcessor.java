@@ -776,6 +776,8 @@ public final class TahoeAudioProcessor implements InvocationHandler {
                         + " rate=" + playbackRate);
             }
             resetPitch();
+        }
+        if (!keepPitch || !keepRatePlan) {
             rateFirst = Double.NaN;
             rateLast = Double.NaN;
             rateMin = Double.POSITIVE_INFINITY;
@@ -783,8 +785,9 @@ public final class TahoeAudioProcessor implements InvocationHandler {
             rateChanges = 0;
             pitchInputFrames = 0;
             pitchOutputFrames = 0;
-        } else if (!keepRatePlan) {
-            playbackRate = 1.0;
+            if (keepPitch) {
+                playbackRate = 1.0;
+            }
         }
         smartActiveFrames = 0;
         firstHitLogged = false;
@@ -1225,6 +1228,7 @@ public final class TahoeAudioProcessor implements InvocationHandler {
                         pitchDrainDeadlineMs = 0;
                         TahoeLaneDsp tailDsp = dsp;
                         if (tailDsp != null) tailDsp.reset();
+                        transitionFrames.reset();
                         dsp27Arm = null;
                         dsp27ActiveFrames = 0L;
                         resetGraphBypass();
