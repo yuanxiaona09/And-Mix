@@ -5470,10 +5470,10 @@ public final class TransitionDiagnostics extends XposedModule {
                         }
                         var leadRegions27 = pending.leadVocals() == null ? null : pending.leadVocals().stream()
                                 .map(v -> new TahoeClassificationOverlap.VocalRegion(v.startSeconds(), v.endSeconds(), v.strength()))
-                                .toList();
+                                .collect(java.util.stream.Collectors.toList());
                         var followRegions27 = vocals == null ? null : vocals.stream()
                                 .map(v -> new TahoeClassificationOverlap.VocalRegion(v.startSeconds(), v.endSeconds(), v.strength()))
-                                .toList();
+                                .collect(java.util.stream.Collectors.toList());
                         TahoeSmartClockPlan.PlaybackEndState leadPrevious27 = null;
                         TahoeSmartClockPlan.PlaybackEndState followPrevious27 = null;
                         boolean contextReady27 = true;
@@ -5652,10 +5652,10 @@ public final class TransitionDiagnostics extends XposedModule {
                         var recipeRanking = new TahoeBeatRanking<TahoeBeatCandidate>();
                         var leadRegions = pending.leadVocals() == null ? null : pending.leadVocals().stream()
                                 .map(v -> new TahoeClassificationOverlap.VocalRegion(v.startSeconds(), v.endSeconds(), v.strength()))
-                                .toList();
+                                .collect(java.util.stream.Collectors.toList());
                         var followRegions = vocals == null ? null : vocals.stream()
                                 .map(v -> new TahoeClassificationOverlap.VocalRegion(v.startSeconds(), v.endSeconds(), v.strength()))
-                                .toList();
+                                .collect(java.util.stream.Collectors.toList());
                         if (FallbackPlaybackFixture.ALL_STYLES) {
                             for (int style : new int[]{3, 6}) {
                                 if (TahoeBeatRecipeSupport.generates(style))

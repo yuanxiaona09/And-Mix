@@ -790,7 +790,8 @@ final class TahoePlanner27 {
                 .filter(result -> result.schedule() != null
                         && Double.isFinite(result.score()) && result.score() > 0.0)
                 .sorted(Comparator.comparingDouble(Result::score).reversed()
-                        .thenComparingInt(Result::styleId)).toList();
+                        .thenComparingInt(Result::styleId))
+                .collect(java.util.stream.Collectors.toList());
         long total = 0;
         for (var result : ordered) total += (long) (result.score() * 1000.0);
         if (total == 0) return ordered.isEmpty() ? null : ordered.get(0);
