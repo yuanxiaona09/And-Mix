@@ -40,13 +40,13 @@ object AutoMixOptions {
             ModuleSettings.MODE_26,
             "macOS 26 核心（默认）",
             "26 核心",
-            "过渡平滑自然，适合大多数流行与电子曲目，\n部分新曲目受限于服务端标注",
+            "经典 macOS 26 智能过渡策略，\n过渡平滑自然，适合大多数流行与电子曲目",
         ),
         AutoMixChoice(
             ModuleSettings.MODE_27,
-            "macOS 27 核心（实验性）",
+            "macOS 27 核心",
             "27 核心",
-            "新增 Dance / Hip-Hop / Pop 策略与 RemixFX，\n实验性功能，部分曲目过渡效果仍在调优",
+            "新增 Dance / Hip-Hop / Pop 策略与 RemixFX，\n支持风格化节拍过渡与空间音频对齐",
         ),
         AutoMixChoice(
             ModuleSettings.MODE_NATIVE,
@@ -131,6 +131,8 @@ class AutoMixUiController(private val appContext: Context) {
         private set
     var coreExclusiveActive by mutableStateOf(false)
         private set
+    var coreUltrasonicKeepAlive by mutableStateOf(false)
+        private set
     var coreBitPerfectActive by mutableStateOf(false)
         private set
     var coreBpDirect by mutableStateOf(false)
@@ -199,6 +201,9 @@ class AutoMixUiController(private val appContext: Context) {
 
     val effectiveExclusive: Boolean
         get() = canToggleExclusive && coreExclusiveActive
+
+    val effectiveUltrasonicKeepAlive: Boolean
+        get() = effectiveExclusive && coreUltrasonicKeepAlive
 
     val autoMixLockedByHiRes: Boolean
         get() = coreRunning && coreHiResLosslessOn
@@ -312,7 +317,9 @@ class AutoMixUiController(private val appContext: Context) {
 
     fun updateExclusive(enabled: Boolean) {
         if (!canToggleExclusive) return
+        val rememberedUltrasonic = snapshot.exclusiveUltrasonicKeepAlive()
         coreExclusiveActive = enabled
+        coreUltrasonicKeepAlive = enabled && rememberedUltrasonic
         val next = ModuleSettings.Snapshot(
             snapshot.autoMix(),
             snapshot.hqResample() || (enabled && (effectiveAutoMix || coreNativeCrossFadeOn)),
@@ -324,12 +331,14 @@ class AutoMixUiController(private val appContext: Context) {
             coreVolMode,
             snapshot.autoMixMode(),
             System.currentTimeMillis(),
-            snapshot.exclusiveUltrasonicKeepAlive(),
+            rememberedUltrasonic,
         )
         commitSnapshot(next)
     }
 
     fun updateExclusiveUltrasonicKeepAlive(enabled: Boolean) {
+        if (!effectiveExclusive) return
+        coreUltrasonicKeepAlive = enabled
         val next = ModuleSettings.Snapshot(
             snapshot.autoMix(),
             snapshot.hqResample(),
@@ -534,6 +543,10 @@ class AutoMixUiController(private val appContext: Context) {
                 coreProbeTimedOut = false
                 uiHandler.removeCallbacks(probeTimeoutTask)
                 val coreEx = intent.getBooleanExtra(ModuleSettings.EXTRA_EXCLUSIVE_ACTIVE, false)
+                coreUltrasonicKeepAlive = coreEx && intent.getBooleanExtra(
+                    ModuleSettings.EXTRA_ULTRASONIC_KEEPALIVE_ACTIVE,
+                    false,
+                )
                 coreBitPerfectActive = intent.getBooleanExtra(ModuleSettings.EXTRA_BITPERFECT_ACTIVE, false)
                 coreBpDirect = intent.getBooleanExtra(ModuleSettings.EXTRA_BP_DIRECT, false)
                 coreExclusiveMode = intent.getStringExtra(ModuleSettings.EXTRA_EXCLUSIVE_MODE) ?: "none"

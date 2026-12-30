@@ -1498,6 +1498,37 @@ public final class TransitionDiagnostics extends XposedModule {
         return 0;
     }
 
+    private final java.util.Map<Integer, String> itemStoreIdById = java.util.Collections.synchronizedMap(
+            new java.util.LinkedHashMap<Integer, String>(64, 0.75f, true) {
+                @Override protected boolean removeEldestEntry(java.util.Map.Entry<Integer, String> eldest) {
+                    return size() > 256;
+                }
+            });
+
+    private String storeIdOfItem(Object item) {
+        if (item == null) return null;
+        int itemId = id(item);
+        String cached = itemStoreIdById.get(itemId);
+        if (cached != null) return cached.isEmpty() ? null : cached;
+        try {
+            String s = reflectString(item, "getSubscriptionStoreId");
+            if (s != null && !s.isEmpty()) {
+                itemStoreIdById.put(itemId, s);
+                return s;
+            }
+        } catch (ReflectiveOperationException | RuntimeException ignored) {}
+        return null;
+    }
+
+    private boolean itemMatchesId(Object item, int plannedId) {
+        if (item == null || plannedId <= 0) return false;
+        if (id(item) == plannedId) return true;
+        String plannedStore = itemStoreIdById.get(plannedId);
+        if (plannedStore == null || plannedStore.isEmpty()) return false;
+        String actualStore = storeIdOfItem(item);
+        return plannedStore.equals(actualStore);
+    }
+
     private static boolean sameSongItem(Object a, Object b) {
         if (a == b) return true;
         if (a == null || b == null) return false;
@@ -2281,12 +2312,42 @@ public final class TransitionDiagnostics extends XposedModule {
     }
 
     private final TahoeExclusiveOutput exclusiveOutput = new TahoeExclusiveOutput(TransitionDiagnostics::emit);
+    private volatile java.lang.ref.WeakReference<android.app.Activity> resumedHostActivityRef;
+    private static final ThreadLocal<Boolean> INTERNAL_VOLUME_STREAM_CALL =
+            ThreadLocal.withInitial(() -> Boolean.FALSE);
+
+    private void syncHostActivityVolumeControlStream() {
+        var ref = resumedHostActivityRef;
+        android.app.Activity activity = ref != null ? ref.get() : null;
+        if (activity == null || activity.isFinishing() || activity.isDestroyed()) return;
+        int desired = exclusiveOutput.shouldUseRemoteVolumeBar()
+                ? android.media.AudioManager.USE_DEFAULT_STREAM_TYPE
+                : android.media.AudioManager.STREAM_MUSIC;
+        Runnable apply = () -> {
+            if (activity.isFinishing() || activity.isDestroyed()) return;
+            INTERNAL_VOLUME_STREAM_CALL.set(Boolean.TRUE);
+            try {
+                if (activity.getVolumeControlStream() != desired) {
+                    activity.setVolumeControlStream(desired);
+                }
+            } catch (Throwable ignored) {
+            } finally {
+                INTERNAL_VOLUME_STREAM_CALL.remove();
+            }
+        };
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            apply.run();
+        } else {
+            activity.runOnUiThread(apply);
+        }
+    }
 
     private void applyHqResamplePolicy(android.content.Context context, ModuleSettings.Snapshot snap) {
         if (snap == null) return;
         exclusiveOutput.attach(context);
         exclusiveOutput.setPolicy(snap.exclusive(), snap.outputBits(), snap.exclusiveVolMode(),
                 snap.exclusiveUltrasonicKeepAlive());
+        syncHostActivityVolumeControlStream();
         boolean effectiveAutoMix = isAutoMixEffectivelyEnabled(snap);
         boolean hqLockedByTransition = snap.exclusive() && (effectiveAutoMix || nativeCrossFadeEnabled);
         boolean effectiveHq = snap.hqResample() || hqLockedByTransition;
@@ -2496,6 +2557,25 @@ public final class TransitionDiagnostics extends XposedModule {
                             }
                         }, TransitionDiagnostics::emit);
                         exclusiveOutput.setVolumeChangeListener(() -> broadcastRuntimeStatus(app));
+                        exclusiveOutput.setRemoteVolumeRouteListener(this::syncHostActivityVolumeControlStream);
+                        app.registerActivityLifecycleCallbacks(new android.app.Application.ActivityLifecycleCallbacks() {
+                            @Override public void onActivityCreated(android.app.Activity activity, android.os.Bundle savedInstanceState) {}
+                            @Override public void onActivityStarted(android.app.Activity activity) {}
+                            @Override public void onActivityResumed(android.app.Activity activity) {
+                                resumedHostActivityRef = new java.lang.ref.WeakReference<>(activity);
+                                syncHostActivityVolumeControlStream();
+                            }
+                            @Override public void onActivityPaused(android.app.Activity activity) {
+                                var ref = resumedHostActivityRef;
+                                if (ref != null && ref.get() == activity) resumedHostActivityRef = null;
+                            }
+                            @Override public void onActivityStopped(android.app.Activity activity) {}
+                            @Override public void onActivitySaveInstanceState(android.app.Activity activity, android.os.Bundle outState) {}
+                            @Override public void onActivityDestroyed(android.app.Activity activity) {
+                                var ref = resumedHostActivityRef;
+                                if (ref != null && ref.get() == activity) resumedHostActivityRef = null;
+                            }
+                        });
                         String settingsSource = null;
                         ModuleSettings.Snapshot remoteSnap = null;
                         try {
@@ -2816,6 +2896,8 @@ public final class TransitionDiagnostics extends XposedModule {
                         Object control = chain.getThisObject();
                         Object lead = periodItem.invoke(control, chain.getArg(0));
                         Object follow = periodItem.invoke(control, chain.getArg(1));
+                        storeIdOfItem(lead);
+                        storeIdOfItem(follow);
                         Long assetDurationUs = tahoeDuration == null ? null
                                 : TahoeDuration.policyDurationUs(
                                         tahoeDuration.observedAssetDurationUs(lead),
@@ -2939,13 +3021,15 @@ public final class TransitionDiagnostics extends XposedModule {
                             }
                             var target = beatMatchedPlan;
                             injectNativeWindow(control, outgoing, incoming, periodItem);
+                            Object outgoingItem = outgoing != null ? periodItem.invoke(control, outgoing) : null;
+                            Object incomingItem = incoming != null ? periodItem.invoke(control, incoming) : null;
                             if (active && target != null && !target.sameTiming(sampledBeatMatchedPlan)
                                     && outgoing != null && incoming != null) {
                                 try {
                                     long leadUs = (Long) leadPosition.invoke(outgoing, chain.getArg(2));
                                     if (leadUs >= target.leadStartUs()
-                                            && id(periodItem.invoke(control, outgoing)) == target.lead()
-                                            && id(periodItem.invoke(control, incoming)) == target.follow()) {
+                                            && itemMatchesId(outgoingItem, target.lead())
+                                            && itemMatchesId(incomingItem, target.follow())) {
                                         sampledBeatMatchedPlan = target;
                                         long bufferedUs = (Long) holderBuffered.invoke(incoming);
                                         boolean prepared = holderPrepared.getBoolean(incoming);
@@ -2980,8 +3064,8 @@ public final class TransitionDiagnostics extends XposedModule {
                             if (FallbackPlaybackFixture.STYLE_EIGHT_SEEK && target != null
                                     && outgoing != null && incoming != null
                                     && holderPrepared.getBoolean(incoming)
-                                    && id(periodItem.invoke(control, outgoing)) == target.lead()
-                                    && id(periodItem.invoke(control, incoming)) == target.follow()) {
+                                    && itemMatchesId(outgoingItem, target.lead())
+                                    && itemMatchesId(incomingItem, target.follow())) {
                                 long rendererUs = (Long) chain.getArg(2);
                                 long leadUs = (Long) leadPosition.invoke(outgoing, rendererUs);
                                 TahoeTransitionPlan alignedBeat = frozenPlan;
@@ -3017,8 +3101,8 @@ public final class TransitionDiagnostics extends XposedModule {
                                     request = smartRequests.get(control);
                                 }
                                 var smart = request == null ? null : request.candidate();
-                                if (smart != null && id(periodItem.invoke(control, outgoing)) == smart.lead()
-                                        && id(periodItem.invoke(control, incoming)) == smart.follow()) {
+                                if (smart != null && itemMatchesId(outgoingItem, smart.lead())
+                                        && itemMatchesId(incomingItem, smart.follow())) {
                                     var regions = smart.regions();
                                     TahoeTransitionPlan alignedSmart = frozenPlan;
                                     boolean useAlignedSmart = alignedSmart != null
@@ -3051,15 +3135,16 @@ public final class TransitionDiagnostics extends XposedModule {
                                                 + " leadUs=" + leadUs + " startUs=" + startUs);
                                     }
                                 } else {
+                                    boolean smartLeadMatch = smart != null && itemMatchesId(outgoingItem, smart.lead());
+                                    boolean smartFollowMatch = smart != null && itemMatchesId(incomingItem, smart.follow());
                                     emitSmartEntranceSkip("candidate:" + (request == null ? -1 : request.sequence())
                                                     + ":" + (smart != null) + ":"
-                                                    + (smart != null && id(periodItem.invoke(control, outgoing)) == smart.lead())
-                                                    + ":" + (smart != null && id(periodItem.invoke(control, incoming)) == smart.follow()),
+                                                    + smartLeadMatch + ":" + smartFollowMatch,
                                             "tahoe-smart-entrance-skip request="
                                             + (request == null ? -1 : request.sequence())
                                             + " reason=candidate smart=" + (smart != null)
-                                            + " leadMatch=" + (smart != null && id(periodItem.invoke(control, outgoing)) == smart.lead())
-                                            + " followMatch=" + (smart != null && id(periodItem.invoke(control, incoming)) == smart.follow()));
+                                            + " leadMatch=" + smartLeadMatch
+                                            + " followMatch=" + smartFollowMatch);
                                 }
                             } else if (FallbackPlaybackFixture.SMART_ENTRANCE && active
                                     && plannedRendererStartUs == Long.MIN_VALUE
@@ -3106,8 +3191,8 @@ public final class TransitionDiagnostics extends XposedModule {
                                                     + " followSongUs=" + requestedFollowUs);
                                 } else if (plannedRendererStartUs != Long.MIN_VALUE
                                         && target != null && outgoing != null && incoming != null
-                                        && id(periodItem.invoke(chain.getThisObject(), outgoing)) == target.lead()
-                                        && id(periodItem.invoke(chain.getThisObject(), incoming)) == target.follow()) {
+                                        && itemMatchesId(outgoingItem, target.lead())
+                                        && itemMatchesId(incomingItem, target.follow())) {
                                     long originNs = SystemClock.elapsedRealtimeNanos() - beatIncomingDeltaUs * 1000L;
                                     long followSeekUs = requestedFollowUs != Long.MIN_VALUE
                                             ? requestedFollowUs : target.followStartUs();
@@ -3295,7 +3380,9 @@ public final class TransitionDiagnostics extends XposedModule {
                         android.media.VolumeProvider.class),
                         this::observeMediaSessionSetPlaybackToRemote),
                 new Probe(exact(android.media.session.MediaSession.class, "release", void.class),
-                        this::observeMediaSessionRelease));
+                        this::observeMediaSessionRelease),
+                new Probe(exact(android.app.Activity.class, "setVolumeControlStream", void.class, int.class),
+                        this::observeActivitySetVolumeControlStream));
         exact(fade, "getCrossFadePhase", phase);
 
         List<HookHandle> installed = new ArrayList<>();
@@ -7190,6 +7277,17 @@ public final class TransitionDiagnostics extends XposedModule {
                 (android.media.session.MediaSession) chain.getThisObject(), chain::proceed);
     }
 
+    private Object observeActivitySetVolumeControlStream(Chain chain) throws Throwable {
+        if (!Boolean.TRUE.equals(INTERNAL_VOLUME_STREAM_CALL.get())
+                && exclusiveOutput.shouldUseRemoteVolumeBar()) {
+            Object arg0 = chain.getArg(0);
+            if (arg0 instanceof Integer stream && stream == android.media.AudioManager.STREAM_MUSIC) {
+                return chain.proceed(new Object[]{ android.media.AudioManager.USE_DEFAULT_STREAM_TYPE });
+            }
+        }
+        return chain.proceed();
+    }
+
     private Object observeSinkPause(Chain chain) throws Throwable {
         Object obj = chain.getThisObject();
         if (obj instanceof AudioTrack at) {
@@ -7952,6 +8050,8 @@ public final class TransitionDiagnostics extends XposedModule {
             var reply = new android.content.Intent(ModuleSettings.ACTION_STATUS_REPLY)
                     .setPackage("dev.amautomix.experimental");
             reply.putExtra(ModuleSettings.EXTRA_EXCLUSIVE_ACTIVE, exActive);
+            reply.putExtra(ModuleSettings.EXTRA_ULTRASONIC_KEEPALIVE_ACTIVE,
+                    exActive && exclusiveOutput.isUltrasonicKeepAliveActive());
             reply.putExtra(ModuleSettings.EXTRA_BITPERFECT_ACTIVE, exclusiveOutput.isBitPerfectActive());
             reply.putExtra(ModuleSettings.EXTRA_BP_DIRECT, bpDirect);
             reply.putExtra(ModuleSettings.EXTRA_EXCLUSIVE_MODE, exclusiveOutput.activeModeLabel());

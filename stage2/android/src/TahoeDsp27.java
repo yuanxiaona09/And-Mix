@@ -268,9 +268,15 @@ final class TahoeDsp27 {
     }
 
     private void processSubBlock(float[] pcm, int base, int frames, double firstSongSec, double songPerFrame) {
+        double endSongSec = firstSongSec + frames * songPerFrame;
         double songSec = firstSongSec + frames * 0.5 * songPerFrame;
-        float playerGain = hasPlayerGain ? (float) eval("player_gain", songSec, 1.0) : 1.0f;
-        float outGain = hasOutGain ? (float) eval("out_gain", songSec, 1.0) : 1.0f;
+        float invFrames = 1.0f / Math.max(1, frames);
+        float playerGain = hasPlayerGain ? (float) eval("player_gain", firstSongSec, 1.0) : 1.0f;
+        float playerGainStep = hasPlayerGain
+                ? ((float) eval("player_gain", endSongSec, 1.0) - playerGain) * invFrames : 0.0f;
+        float outGain = hasOutGain ? (float) eval("out_gain", firstSongSec, 1.0) : 1.0f;
+        float outGainStep = hasOutGain
+                ? ((float) eval("out_gain", endSongSec, 1.0) - outGain) * invFrames : 0.0f;
 
         if (hasPeakEq) {
             peakEq.configurePeak(eval("Fcf1", songSec, 2500.0), eval("Fcg1", songSec, 0.0),
@@ -380,10 +386,16 @@ final class TahoeDsp27 {
         }
         double beatFrames = 60.0 * sampleRate / rxBpm;
 
-        // Configure wet/dry send-return parameters
-        float sendGain = hasWetBranch ? (float) eval("send_mixer_gain", songSec, 1.0) : 1.0f;
-        float dryGain = hasDryMixer ? (float) eval("fx_mixer_dry", songSec, 1.0) : 1.0f;
-        float wetGain = hasWetBranch ? (float) eval("fx_mixer_wet", songSec, 0.0) : 0.0f;
+        // Configure wet/dry send-return parameters (linearly ramped per-sample across the subblock)
+        float sendGain = hasWetBranch ? (float) eval("send_mixer_gain", firstSongSec, 1.0) : 1.0f;
+        float sendGainStep = hasWetBranch
+                ? ((float) eval("send_mixer_gain", endSongSec, 1.0) - sendGain) * invFrames : 0.0f;
+        float dryGain = hasDryMixer ? (float) eval("fx_mixer_dry", firstSongSec, 1.0) : 1.0f;
+        float dryGainStep = hasDryMixer
+                ? ((float) eval("fx_mixer_dry", endSongSec, 1.0) - dryGain) * invFrames : 0.0f;
+        float wetGain = hasWetBranch ? (float) eval("fx_mixer_wet", firstSongSec, 0.0) : 0.0f;
+        float wetGainStep = hasWetBranch
+                ? ((float) eval("fx_mixer_wet", endSongSec, 0.0) - wetGain) * invFrames : 0.0f;
         boolean hp2Active = false;
         boolean lp2Active = false;
         if (hasWetBranch) {
@@ -577,10 +589,14 @@ final class TahoeDsp27 {
             if (hpActive) {
                 l = hp1.processL(l);
                 r = hp1.processR(r);
+            } else if (hasHp) {
+                hp1.trackBypass(l, r);
             }
             if (lpActive) {
                 l = lp1.processL(l);
                 r = lp1.processR(r);
+            } else if (hasLp) {
+                lp1.trackBypass(l, r);
             }
 
             // 3. Split the main lane into Gain3 and the send-return branch.
@@ -628,6 +644,11 @@ final class TahoeDsp27 {
             // 4. Receive Mixer out_gain
             pcm[base + i * 2] = l * outGain;
             pcm[base + i * 2 + 1] = r * outGain;
+            playerGain += playerGainStep;
+            sendGain += sendGainStep;
+            dryGain += dryGainStep;
+            wetGain += wetGainStep;
+            outGain += outGainStep;
         }
     }
 
@@ -951,6 +972,17 @@ final class TahoeDsp27 {
 
         private static double filterAngle(double cutoffHz, int sr) {
             return Math.min(TWO_PI * Math.max(10.0, cutoffHz) / sr, MAX_ANGLE);
+        }
+
+        void trackBypass(float l, float r) {
+            x2L = x1L;
+            x1L = l;
+            y2L = y1L;
+            y1L = l;
+            x2R = x1R;
+            x1R = r;
+            y2R = y1R;
+            y1R = r;
         }
 
         float processL(float x) {

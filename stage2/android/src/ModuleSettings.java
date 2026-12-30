@@ -41,6 +41,7 @@ public final class ModuleSettings {
     public static final String EXTRA_LOG_BYTES = "log_bytes";
     public static final String EXTRA_LOG_FILE = "log_file";
     public static final String EXTRA_EXCLUSIVE_ACTIVE = "exclusive_active";
+    public static final String EXTRA_ULTRASONIC_KEEPALIVE_ACTIVE = "exclusive_ultrasonic_keepalive_active";
     public static final String EXTRA_BITPERFECT_ACTIVE = "bitperfect_active";
     public static final String EXTRA_BP_DIRECT = "bp_direct";
     public static final String EXTRA_EXCLUSIVE_MODE = "exclusive_mode";
@@ -87,6 +88,8 @@ public final class ModuleSettings {
             }
             // Core constraint: AutoMix (26 or 27) + Exclusive forces HQ Resample ON.
             if (autoMix && exclusive) hqResample = true;
+            // Note: exclusiveUltrasonicKeepAlive preserves the user's remembered preference
+            // across Exclusive OFF/ON cycles; runtime activation is gated by Exclusive being ON.
             if (outputBits == null || outputBits.isEmpty()) outputBits = "auto";
             if (!ENGINE_KAISER.equalsIgnoreCase(resampleEngine)) resampleEngine = ENGINE_SOXR;
             else resampleEngine = ENGINE_KAISER;

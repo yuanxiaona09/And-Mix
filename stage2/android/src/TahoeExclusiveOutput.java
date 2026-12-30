@@ -49,7 +49,7 @@ import java.util.function.Consumer;
  *    alignment against the primary lane's transition start frame. */
 public final class TahoeExclusiveOutput {
     private static final String ACTION_VOLUME_CHANGED = "android.media.VOLUME_CHANGED_ACTION";
-    private static final int REMOTE_VOLUME_MAX_STEPS = 33;
+    private static final int REMOTE_VOLUME_MAX_STEPS = 100;
     private static final long VOLUME_SAVE_DELAY_MS = 80;
 
     private static final ThreadLocal<Boolean> INTERNAL_HOST_CALL =
@@ -206,8 +206,14 @@ public final class TahoeExclusiveOutput {
         registerVolumeReceiver();
     }
 
+    private volatile Runnable remoteVolumeRouteListener;
+
     public void setVolumeChangeListener(Runnable listener) {
         this.volumeChangeListener = listener;
+    }
+
+    public void setRemoteVolumeRouteListener(Runnable listener) {
+        this.remoteVolumeRouteListener = listener;
     }
 
     public void setPolicy(boolean enabled, String outputBits) {
@@ -219,9 +225,10 @@ public final class TahoeExclusiveOutput {
     }
 
     public void setPolicy(boolean enabled, String outputBits, String volMode, boolean ultrasonicKeepAlive) {
+        boolean effectiveUltrasonic = enabled && ultrasonicKeepAlive;
         boolean prevUltrasonic = this.ultrasonicKeepAlive;
-        this.ultrasonicKeepAlive = ultrasonicKeepAlive;
-        if (prevUltrasonic != ultrasonicKeepAlive) {
+        this.ultrasonicKeepAlive = effectiveUltrasonic;
+        if (prevUltrasonic != effectiveUltrasonic) {
             boolean wasKeepAlivePlaying;
             synchronized (keepAliveLock) {
                 wasKeepAlivePlaying = keepAlivePlaying;
@@ -275,6 +282,10 @@ public final class TahoeExclusiveOutput {
 
     public String volumeMode() {
         return volumeMode;
+    }
+
+    public boolean isUltrasonicKeepAliveActive() {
+        return enabled && ultrasonicKeepAlive;
     }
 
     public boolean isHardwareVolumeActive() {
@@ -546,7 +557,9 @@ public final class TahoeExclusiveOutput {
     }
 
     private void syncRemoteVolumeProvider() {
+        boolean routeChanged = false;
         synchronized (sessionLock) {
+            boolean wasAttached = activeVolumeProvider != null;
             MediaSession previous = activeMediaSessionRef != null ? activeMediaSessionRef.get() : null;
             MediaSession session = null;
             HostSessionState best = null;
@@ -570,34 +583,42 @@ public final class TahoeExclusiveOutput {
             }
             if (session == null) {
                 activeVolumeProvider = null;
-                return;
-            }
-            if (activeVolumeProvider == null && best.localAttributes == null && best.remoteProvider == null) {
-                try {
-                    var info = session.getController().getPlaybackInfo();
-                    if (info != null) best.localAttributes = info.getAudioAttributes();
-                } catch (RuntimeException ignored) {}
-            }
-            boolean fixed = ModuleSettings.VOL_MODE_FIXED_0DB.equals(volumeMode);
-            int control = fixed ? VolumeProvider.VOLUME_CONTROL_FIXED : VolumeProvider.VOLUME_CONTROL_ABSOLUTE;
-            VolumeProvider provider = activeVolumeProvider;
-            if (provider == null || activeVolumeProviderControl != control) {
-                provider = createRemoteVolumeProvider(control, fixed);
-            }
-            if (provider != activeVolumeProvider || !isRemotePlayback(session)) {
-                INTERNAL_SESSION_CALL.set(Boolean.TRUE);
-                try {
-                    session.setPlaybackToRemote(provider);
-                    activeVolumeProvider = provider;
-                    activeVolumeProviderControl = control;
-                    emit("tahoe-exclusive-remote-vol attached pct=" + activeVolumePercent);
-                } catch (RuntimeException failure) {
-                    emit("tahoe-exclusive-remote-vol-error reason=" + failure.getClass().getSimpleName());
-                } finally {
-                    INTERNAL_SESSION_CALL.remove();
+                routeChanged = wasAttached;
+            } else {
+                if (activeVolumeProvider == null && best.localAttributes == null && best.remoteProvider == null) {
+                    try {
+                        var info = session.getController().getPlaybackInfo();
+                        if (info != null) best.localAttributes = info.getAudioAttributes();
+                    } catch (RuntimeException ignored) {}
                 }
+                boolean fixed = ModuleSettings.VOL_MODE_FIXED_0DB.equals(volumeMode);
+                int control = fixed ? VolumeProvider.VOLUME_CONTROL_FIXED : VolumeProvider.VOLUME_CONTROL_ABSOLUTE;
+                VolumeProvider provider = activeVolumeProvider;
+                if (provider == null || activeVolumeProviderControl != control) {
+                    provider = createRemoteVolumeProvider(control, fixed);
+                }
+                if (provider != activeVolumeProvider || !isRemotePlayback(session)) {
+                    INTERNAL_SESSION_CALL.set(Boolean.TRUE);
+                    try {
+                        session.setPlaybackToRemote(provider);
+                        activeVolumeProvider = provider;
+                        activeVolumeProviderControl = control;
+                        emit("tahoe-exclusive-remote-vol attached pct=" + activeVolumePercent);
+                    } catch (RuntimeException failure) {
+                        emit("tahoe-exclusive-remote-vol-error reason=" + failure.getClass().getSimpleName());
+                    } finally {
+                        INTERNAL_SESSION_CALL.remove();
+                    }
+                }
+                updateProviderVolumeLocked();
+                routeChanged = wasAttached != (activeVolumeProvider != null);
             }
-            updateProviderVolumeLocked();
+        }
+        if (routeChanged) {
+            Runnable listener = remoteVolumeRouteListener;
+            if (listener != null) {
+                try { listener.run(); } catch (Throwable ignored) {}
+            }
         }
     }
 
@@ -1913,6 +1934,26 @@ public final class TahoeExclusiveOutput {
         synchronized (keepAliveLock) {
             if (shouldPlay) {
                 boolean wantUltrasonic = this.ultrasonicKeepAlive;
+                if (!wantUltrasonic) {
+                    if (keepAliveTrack != null) {
+                        AudioTrack old = keepAliveTrack;
+                        keepAliveTrack = null;
+                        keepAlivePlaying = false;
+                        keepAliveTrackIsUltrasonic = false;
+                        keepAliveSpeakerPinned = false;
+                        INTERNAL_HOST_CALL.set(Boolean.TRUE);
+                        try { old.pause(); } catch (Throwable ignored) {}
+                        try { old.stop(); } catch (Throwable ignored) {}
+                        try { old.release(); } catch (Throwable ignored) {}
+                        INTERNAL_HOST_CALL.set(Boolean.FALSE);
+                    }
+                    boolean wlHeld = acquireWakeLockLocked();
+                    if (!keepAlivePlaying) {
+                        keepAlivePlaying = true;
+                        emit("tahoe-exclusive-keepalive state=playing mode=wakelock-only wakelock=" + wlHeld);
+                    }
+                    return;
+                }
                 if (keepAliveTrack != null && keepAliveTrackIsUltrasonic != wantUltrasonic) {
                     AudioTrack old = keepAliveTrack;
                     keepAliveTrack = null;
@@ -1926,9 +1967,13 @@ public final class TahoeExclusiveOutput {
                 if (keepAlivePlaying && keepAliveTrack != null) return;
                 if (keepAliveTrack == null) {
                     try {
+                        // Use USAGE_ASSISTANCE_ACCESSIBILITY (never STREAM_MUSIC) so
+                        // AudioSystem.isStreamActive(STREAM_MUSIC) stays false and
+                        // third-party apps continue routing hardware volume keys to
+                        // our 1%-step Remote VolumeProvider instead of local media volume.
                         AudioAttributes attrs = new AudioAttributes.Builder()
-                                .setUsage(AudioAttributes.USAGE_MEDIA)
-                                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                                .setUsage(AudioAttributes.USAGE_ASSISTANCE_ACCESSIBILITY)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
                                 .build();
                         AudioFormat fmt = new AudioFormat.Builder()
                                 .setSampleRate(48_000)
@@ -1936,55 +1981,25 @@ public final class TahoeExclusiveOutput {
                                 .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
                                 .build();
                         AudioDeviceInfo speaker = findBuiltinSpeakerDevice();
-                        if (wantUltrasonic) {
-                            int minBytes = AudioTrack.getMinBufferSize(
-                                    48_000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
-                            int bytes = Math.max(Math.max(minBytes, 0), 9600 * 2); // >= 200 ms stream buffer
-                            AudioTrack t = new AudioTrack.Builder()
-                                    .setAudioAttributes(attrs)
-                                    .setAudioFormat(fmt)
-                                    .setBufferSizeInBytes(bytes)
-                                    .setTransferMode(AudioTrack.MODE_STREAM)
-                                    .build();
-                            keepAliveTrack = t;
-                            keepAliveTrackIsUltrasonic = true;
-                            byte[] chunk = ensureUltrasonicChunkLocked();
-                            INTERNAL_HOST_CALL.set(Boolean.TRUE);
-                            try {
-                                keepAliveSpeakerPinned = speaker != null && t.setPreferredDevice(speaker);
-                                t.setVolume(0.5f);
-                                t.write(chunk, 0, chunk.length, AudioTrack.WRITE_NON_BLOCKING);
-                            } finally {
-                                INTERNAL_HOST_CALL.set(Boolean.FALSE);
-                            }
-                        } else {
-                            int frames = 4800; // 100 ms @ 48 kHz mono PCM16 (9.6 KB static buffer)
-                            int bytes = frames * 2;
-                            AudioTrack t = new AudioTrack.Builder()
-                                    .setAudioAttributes(attrs)
-                                    .setAudioFormat(fmt)
-                                    .setBufferSizeInBytes(bytes)
-                                    .setTransferMode(AudioTrack.MODE_STATIC)
-                                    .build();
-                            keepAliveTrack = t;
-                            keepAliveTrackIsUltrasonic = false;
-                            byte[] zeros = new byte[bytes];
-                            INTERNAL_HOST_CALL.set(Boolean.TRUE);
-                            try {
-                                // Pin the silent keep-alive track to the built-in speaker so
-                                // AudioFlinger never routes it to the USB DAC whose kernel
-                                // snd-usb-audio driver was detached by usbdevfs (which stalls
-                                // the USB MixerThread and lets ColorOS Hans / cgroup freezer
-                                // freeze Apple Music in the background).
-                                keepAliveSpeakerPinned = speaker != null && t.setPreferredDevice(speaker);
-                                t.write(zeros, 0, zeros.length);
-                                t.setLoopPoints(0, frames, -1);
-                                // Non-zero track gain passes OEM volume==0 silent filters while
-                                // 100% zero PCM guarantees absolute silence with zero pop/hiss.
-                                t.setVolume(0.01f);
-                            } finally {
-                                INTERNAL_HOST_CALL.set(Boolean.FALSE);
-                            }
+                        int minBytes = AudioTrack.getMinBufferSize(
+                                48_000, AudioFormat.CHANNEL_OUT_MONO, AudioFormat.ENCODING_PCM_16BIT);
+                        int bytes = Math.max(Math.max(minBytes, 0), 9600 * 2); // >= 200 ms stream buffer
+                        AudioTrack t = new AudioTrack.Builder()
+                                .setAudioAttributes(attrs)
+                                .setAudioFormat(fmt)
+                                .setBufferSizeInBytes(bytes)
+                                .setTransferMode(AudioTrack.MODE_STREAM)
+                                .build();
+                        keepAliveTrack = t;
+                        keepAliveTrackIsUltrasonic = true;
+                        byte[] chunk = ensureUltrasonicChunkLocked();
+                        INTERNAL_HOST_CALL.set(Boolean.TRUE);
+                        try {
+                            keepAliveSpeakerPinned = speaker != null && t.setPreferredDevice(speaker);
+                            t.setVolume(0.5f);
+                            t.write(chunk, 0, chunk.length, AudioTrack.WRITE_NON_BLOCKING);
+                        } finally {
+                            INTERNAL_HOST_CALL.set(Boolean.FALSE);
                         }
                     } catch (Throwable failure) {
                         keepAliveTrack = null;
@@ -2009,8 +2024,7 @@ public final class TahoeExclusiveOutput {
                     }
                 }
                 boolean wlHeld = acquireWakeLockLocked();
-                emit("tahoe-exclusive-keepalive state=playing mode="
-                        + (keepAliveTrackIsUltrasonic ? "ultrasonic-stream" : "static-zero")
+                emit("tahoe-exclusive-keepalive state=playing mode=ultrasonic-stream"
                         + " wakelock=" + wlHeld
                         + " speakerPinned=" + keepAliveSpeakerPinned
                         + " routedType=" + routedType);

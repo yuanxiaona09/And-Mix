@@ -724,7 +724,7 @@ private fun SettingsSections(
             )
             Menu(
                 anchor = engineAnchor,
-                expanded = engineMenuOpen,
+                expanded = engineMenuOpen && hqEnabled,
                 onDismissRequest = { engineMenuOpen = false },
                 items = AutoMixOptions.engines.map {
                     CouiMenuItem(it.value, it.label, selected = it.value == selectedEngine.value)
@@ -778,7 +778,7 @@ private fun SettingsSections(
             )
             Menu(
                 anchor = rateAnchor,
-                expanded = rateMenuOpen,
+                expanded = rateMenuOpen && hqEnabled,
                 onDismissRequest = { rateMenuOpen = false },
                 items = activeRateOptions.map {
                     CouiMenuItem(it.value, it.label, selected = it.value == selectedRate.value)
@@ -848,6 +848,7 @@ private fun SettingsSections(
     }
 
     val volEnabled = controller.canToggleExclusive
+    val ultrasonicEnabled = controller.effectiveExclusive
     val isFixed0dB = ModuleSettings.VOL_MODE_FIXED_0DB.equals(controller.coreVolMode, ignoreCase = true)
     val volHint = when {
         isFixed0dB -> "固定 0 dB 满电平直通（无数字衰减 · Bit-Perfect）"
@@ -860,12 +861,12 @@ private fun SettingsSections(
     }
 
     Group(
-        title = "独占输出（实验中）",
+        title = "独占输出",
         footer = exclusiveFooter,
         colors = colors,
     ) {
         CouiSwitchItem(
-            title = "USB DAC 独占输出（实验中）",
+            title = "USB DAC 独占输出",
             summary = if (controller.exclusiveLockedByDolby) {
                 "杜比全景声已开启，独占输出已自动锁定"
             } else {
@@ -928,7 +929,7 @@ private fun SettingsSections(
             )
             Menu(
                 anchor = volModeAnchor,
-                expanded = volModeMenuOpen,
+                expanded = volModeMenuOpen && volEnabled,
                 onDismissRequest = { volModeMenuOpen = false },
                 items = AutoMixOptions.volModes.map { opt ->
                     val label = if (opt.value == ModuleSettings.VOL_MODE_HARDWARE && controller.coreHwVolUnsupported) {
@@ -1010,14 +1011,22 @@ private fun SettingsSections(
         }
         Divider()
         CouiSwitchItem(
-            title = "后台防冻结兼容模式（超声波保活）",
-            summary = "仅在手机系统已对 Apple Music 开启「允许完全后台行为」后仍出现后台冻结无声时再尝试；若出现扬声器异响或其他异常请立即关闭",
-            checked = snap.exclusiveUltrasonicKeepAlive(),
-            enabled = true,
+            title = "后台防冻结兼容模式",
+            summary = when {
+                ultrasonicEnabled ->
+                    "24 kHz 超声波保活，绕过系统后台静音冻结；若出现扬声器异响请关闭"
+                snap.exclusiveUltrasonicKeepAlive() ->
+                    "已记忆开启，下次开启独占输出时将自动启用"
+                else ->
+                    "需先开启 USB DAC 独占输出后才可配置"
+            },
+            checked = controller.effectiveUltrasonicKeepAlive,
+            enabled = ultrasonicEnabled,
             dark = dark,
             colors = colors,
             extraTopPadding = false,
             onCheckedChange = { wantEnable ->
+                if (!ultrasonicEnabled) return@CouiSwitchItem
                 if (wantEnable) {
                     ultrasonicKeepAliveDialogOpen = true
                 } else {
@@ -1060,7 +1069,7 @@ private fun SettingsSections(
                         style = CouiButtonStyle.Secondary,
                     )
                     CouiButton(
-                        text = "确认启用 0 dB",
+                        text = "启用 0 dB",
                         onClick = {
                             fixed0dBDialogOpen = false
                             controller.updateExclusiveVolMode(ModuleSettings.VOL_MODE_FIXED_0DB)
@@ -1083,18 +1092,19 @@ private fun SettingsSections(
                     .padding(20.dp),
             ) {
                 M3Text(
-                    text = "建议开启完全后台运行",
+                    text = "建议允许完全后台运行",
                     fontSize = 18.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = CouiTheme.colorScheme.accent,
+                    color = colors.title,
                 )
                 Spacer(Modifier.height(10.dp))
                 M3Text(
-                    text = "检测到 Apple Music 尚未在系统设置中开启「允许完全后台行为 / 电池不优化」。\n\n在 USB DAC 独占模式下，部分系统（如 ColorOS / MIUI 墓碑机制）可能在切到后台约 1 分钟后冻结播放进程导致无声。建议前往系统设置放行 Apple Music 后台运行；若开启后仍偶发冻结，再尝试下方的「后台防冻结兼容模式」。",
+                    text = "检测到 Apple Music 尚未关闭电池优化。独占播放切至后台后可能被系统冻结导致无声，建议在系统设置中放行后台运行。",
                     fontSize = 13.5.sp,
-                    color = colors.title,
+                    lineHeight = 20.sp,
+                    color = colors.summary,
                 )
-                Spacer(Modifier.height(12.dp))
+                Spacer(Modifier.height(8.dp))
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1111,13 +1121,13 @@ private fun SettingsSections(
                         color = colors.summary,
                     )
                 }
-                Spacer(Modifier.height(14.dp))
+                Spacer(Modifier.height(12.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(10.dp),
                 ) {
                     CouiButton(
-                        text = "暂不开启，继续独占",
+                        text = "继续独占",
                         onClick = {
                             if (bgBatteryDontShowAgain) controller.dismissBackgroundBatteryPrompt()
                             bgBatteryDialogOpen = false
@@ -1127,7 +1137,7 @@ private fun SettingsSections(
                         style = CouiButtonStyle.Secondary,
                     )
                     CouiButton(
-                        text = "去系统设置开启",
+                        text = "去设置",
                         onClick = {
                             if (bgBatteryDontShowAgain) controller.dismissBackgroundBatteryPrompt()
                             bgBatteryDialogOpen = false
@@ -1152,17 +1162,40 @@ private fun SettingsSections(
                     .padding(20.dp),
             ) {
                 M3Text(
-                    text = "后台防冻结兼容模式说明",
+                    text = "后台防冻结兼容模式",
                     fontSize = 18.sp,
                     fontWeight = FontWeight.SemiBold,
-                    color = CouiTheme.colorScheme.accent,
-                )
-                Spacer(Modifier.height(10.dp))
-                M3Text(
-                    text = "请先在手机「设置 → 应用 → Apple Music → 耗电管理」中开启「允许完全后台行为 / 电池不优化」（并建议在最近任务中加锁）。仅在完成系统设置后后台仍出现冻结无声时，再尝试开启此兼容选项。\n\n• 工作原理：独占播放期间，模块会向手机内置扬声器持续发送人耳不可闻的 24 kHz 极微幅（-60 dBFS）超声波流，用于绕过部分系统（如 ColorOS 墓碑）的 60 秒后台静音检测。\n• 异常提醒：如开启后出现扬声器异响、电流声、发热或其他异常，请立即关闭此开关恢复默认全零静音保活。",
-                    fontSize = 13.5.sp,
                     color = colors.title,
                 )
+                Spacer(Modifier.height(8.dp))
+                M3Text(
+                    text = "仅建议在系统已允许 Apple Music 完全后台运行后，仍出现后台冻结无声时开启。",
+                    fontSize = 13.5.sp,
+                    lineHeight = 20.sp,
+                    color = colors.summary,
+                )
+                Spacer(Modifier.height(12.dp))
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(CouiShape(14.dp, 3f))
+                        .background(colors.background)
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                ) {
+                    M3Text(
+                        text = "原理：独占期间向内置扬声器发送人耳不可闻的 24 kHz（-60 dBFS）微幅超声波，绕过系统后台静音冻结。",
+                        fontSize = 12.5.sp,
+                        lineHeight = 18.sp,
+                        color = colors.title,
+                    )
+                    M3Text(
+                        text = "注意：如出现扬声器异响、电流声或发热，请立即关闭。",
+                        fontSize = 12.5.sp,
+                        lineHeight = 18.sp,
+                        color = CouiTheme.colorScheme.accent,
+                    )
+                }
                 Spacer(Modifier.height(18.dp))
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -1175,7 +1208,7 @@ private fun SettingsSections(
                         style = CouiButtonStyle.Secondary,
                     )
                     CouiButton(
-                        text = "我已知晓，开启",
+                        text = "开启",
                         onClick = {
                             ultrasonicKeepAliveDialogOpen = false
                             controller.updateExclusiveUltrasonicKeepAlive(true)

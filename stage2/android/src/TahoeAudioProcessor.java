@@ -1354,11 +1354,14 @@ public final class TahoeAudioProcessor implements InvocationHandler {
                 ? (pitchLatencyFrames / (double) outRate) * blockRate : 0.0;
         double renderedSong = Double.isFinite(song) ? Math.max(0.0, song - latencySec) : song;
         // C27-07: run Core 27 DSP graph AFTER pitch.stretch (matching macOS
-        // AVMutableComposition CMTimeMapping -> MTAudioProcessingTap AUDSPGraph)
-        // with strict [regionStart, regionEnd] bypa window (0x2b5e7e8ec).
+        // AVMutableComposition CMTimeMapping -> MTAudioProcessingTap AUDSPGraph).
+        // For outgoing lane (lane == 0), continue holding the final ramp state
+        // (out_gain = 0.0 / low-pass = 200 Hz) past endSec until fade-reset
+        // disarms dsp27Arm, matching macOS track truncation and Core 26's
+        // TahoeLaneDsp so ExoPlayer's ~350 ms post-window drain never unmutes.
         if (arm27 != null && canProcessDsp27() && Double.isFinite(renderedSong) && produced > 0) {
             double blockEndSong = renderedSong + (outRate > 0 ? (produced / (double) outRate) * blockRate : 0.0);
-            if (blockEndSong >= arm27.startSec() && renderedSong <= arm27.endSec()) {
+            if (blockEndSong >= arm27.startSec() && (arm27.lane() == 0 || renderedSong <= arm27.endSec())) {
                 if (!firstHitLogged && blockEndSong >= arm27.startSec()) {
                     firstHitLogged = true;
                     emit("tahoe-dsp27-first-hit lane=" + lane + " serial=" + serial
@@ -1450,6 +1453,19 @@ public final class TahoeAudioProcessor implements InvocationHandler {
                 emit("tahoe-smart-effect-error serial=" + serial
                         + " reason=" + failure.getClass().getSimpleName());
                 smart = null;
+            }
+        }
+        if (smart == null && tailResampler != null) {
+            // Feed unclipped float32 directly into SoXR / Kaiser-Sinc instead of
+            // quantizing and hard-clipping to intermediate PCM16 first.
+            ByteBuffer floatTarget = replaceOutput(produced * channels * Float.BYTES);
+            floatTarget.asFloatBuffer().put(out, 0, produced * channels);
+            floatTarget.position(0).limit(produced * channels * Float.BYTES);
+            ByteBuffer resampled = applyTailResampleWithEncoding(
+                    floatTarget, produced, android.media.AudioFormat.ENCODING_PCM_FLOAT);
+            if (resampled != floatTarget) {
+                if (pitched) PITCHED_OUTPUT.set(resampled);
+                return;
             }
         }
         var target = replaceOutput(produced * frameBytes);
@@ -1595,6 +1611,10 @@ public final class TahoeAudioProcessor implements InvocationHandler {
     }
 
     private ByteBuffer applyTailResample(ByteBuffer stage1Out, int stage1Frames) {
+        return applyTailResampleWithEncoding(stage1Out, stage1Frames, inEncoding);
+    }
+
+    private ByteBuffer applyTailResampleWithEncoding(ByteBuffer stage1Out, int stage1Frames, int srcEncoding) {
         TahoeResampler resampler = tailResampler;
         if (resampler == null || stage1Frames <= 0 || !stage1Out.hasRemaining()) {
             return stage1Out;
@@ -1608,7 +1628,7 @@ public final class TahoeAudioProcessor implements InvocationHandler {
         } else {
             resampleSpare.clear();
         }
-        int produced = resampler.processBytes(stage1Out, stage1Frames, inEncoding,
+        int produced = resampler.processBytes(stage1Out, stage1Frames, srcEncoding,
                 resampleSpare, tailEncoding);
         if (produced < 0) {
             return stage1Out;
@@ -1804,17 +1824,19 @@ public final class TahoeAudioProcessor implements InvocationHandler {
         boolean isInt32 = inEncoding == android.media.AudioFormat.ENCODING_PCM_32BIT
                 || inEncoding == EXO_PCM_32BIT;
         for (int i = 0; i < count; i++) {
-            float value = Math.max(-1f, Math.min(1f, pcm[i]));
+            float raw = pcm[i];
+            if (sampleBytes == 4 && !isInt32) {
+                target.putFloat(Float.isFinite(raw) ? raw : 0f);
+                continue;
+            }
+            float value = Math.max(-1f, Math.min(1f, raw));
             switch (sampleBytes) {
                 case 2 -> target.putShort((short) Math.round(value * 32767f));
                 case 3 -> {
                     int sample = Math.round(value * 8388607f);
                     target.put((byte) sample).put((byte) (sample >> 8)).put((byte) (sample >> 16));
                 }
-                default -> {
-                    if (isInt32) target.putInt((int) Math.round(value * 2147483647.0));
-                    else target.putFloat(value);
-                }
+                default -> target.putInt((int) Math.round(value * 2147483647.0));
             }
         }
     }
