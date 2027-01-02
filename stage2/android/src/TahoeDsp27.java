@@ -85,10 +85,14 @@ final class TahoeDsp27 {
     private float[] repBufR;
     private boolean repCapturing = false;
     private int repCapturePos = 0;
+    private double repCapturePhase = 0.0;
+    private double repCaptureBpm = 120.0;
+    private double repCurrentBpm = 120.0;
+    private double repCapturedScale = 1.0;
     private boolean repActive = false;
     private int repLastRate = -1;
     private int repLoopLen = 1;
-    private int repLoopPos = 0;
+    private double repLoopPhase = 0.0;
     private float repDrySmoothed = 1.0f;
     private float repWetSmoothed = 0.0f;
     // 26B131 CLiveRemixer::OnProcess (0x2ad620144): Q0 (PRE) vs Q2 (POST) slot latch.
@@ -163,17 +167,18 @@ final class TahoeDsp27 {
 
         if (hasRemixFx) {
             double minBpm = computeMinRemixBpm(this.ramps);
+            double minEffectiveBpm = Math.max(MIN_REMIX_BPM, minBpm * 0.75);
             if (allowRemixBufferFx && !repeaterControls.isEmpty()) {
                 double maxRepBeats = computeMaxRepeaterBeats(repeaterControls);
                 int maxRepeaterSamples = Math.max(maxDelaySamples,
-                        (int) Math.ceil(this.sampleRate * (60.0 / minBpm) * maxRepBeats) + 1);
+                        (int) Math.ceil(this.sampleRate * (60.0 / minEffectiveBpm) * maxRepBeats) + 16);
                 this.repBufL = new float[maxRepeaterSamples];
                 this.repBufR = new float[maxRepeaterSamples];
             }
             int flangerCap = Math.max(256, (int) Math.ceil(this.sampleRate * 0.03));
             this.flangerBufL = new float[flangerCap];
             this.flangerBufR = new float[flangerCap];
-            int tapeDelayCapacity = (int) Math.ceil(this.sampleRate * (240.0 / minBpm)) + 1;
+            int tapeDelayCapacity = (int) Math.ceil(this.sampleRate * (240.0 / minEffectiveBpm)) + 4;
             this.rxDelayBufL = (allowRemixBufferFx && hasParam("remixfx_delay_on")) ? new float[tapeDelayCapacity] : null;
             this.rxDelayBufR = rxDelayBufL != null ? new float[tapeDelayCapacity] : null;
             this.rxReverb = allowRemixBufferFx ? new AppleReverb2(this.sampleRate) : null;
@@ -216,15 +221,19 @@ final class TahoeDsp27 {
         if (repBufL != null) {
             Arrays.fill(repBufL, 0f);
             Arrays.fill(repBufR, 0f);
-            repCapturing = false;
-            repCapturePos = 0;
-            repActive = false;
-            repLastRate = -1;
-            repLoopLen = 1;
-            repLoopPos = 0;
-            repDrySmoothed = 1.0f;
-            repWetSmoothed = 0.0f;
         }
+        repCapturing = false;
+        repCapturePos = 0;
+        repCapturePhase = 0.0;
+        repCaptureBpm = 120.0;
+        repCurrentBpm = 120.0;
+        repCapturedScale = 1.0;
+        repActive = false;
+        repLastRate = -1;
+        repLoopLen = 1;
+        repLoopPhase = 0.0;
+        repDrySmoothed = 1.0f;
+        repWetSmoothed = 0.0f;
         repPostQ1 = false;
         rxRevWasOn = false;
         rxRevPostQ1 = true;
@@ -262,12 +271,13 @@ final class TahoeDsp27 {
         while (pos < frames) {
             int chunk = Math.min(SUBBLOCK_FRAMES, frames - pos);
             double songSec = startSongSec + pos * songPerFrame;
-            processSubBlock(pcm, offset + pos * 2, chunk, songSec, songPerFrame);
+            processSubBlock(pcm, offset + pos * 2, chunk, songSec, songPerFrame, safeRate);
             pos += chunk;
         }
     }
 
-    private void processSubBlock(float[] pcm, int base, int frames, double firstSongSec, double songPerFrame) {
+    private void processSubBlock(float[] pcm, int base, int frames, double firstSongSec,
+                                 double songPerFrame, double rateScale) {
         double endSongSec = firstSongSec + frames * songPerFrame;
         double songSec = firstSongSec + frames * 0.5 * songPerFrame;
         float invFrames = 1.0f / Math.max(1, frames);
@@ -323,7 +333,7 @@ final class TahoeDsp27 {
         if (hasRemixFx) {
             double subSec = frames / (double) sampleRate;
             double cutoffAlpha = 1.0 - Math.exp(-subSec / 0.050);
-            rxBpm = clamp(eval("remixfx_beats_per_minute", songSec, 120.0), MIN_REMIX_BPM, 260.0);
+            rxBpm = clamp(eval("remixfx_beats_per_minute", songSec, 120.0) * rateScale, MIN_REMIX_BPM, 260.0);
             rxFaOn = eval("remixfx_filter_a_on", songSec, 0.0) >= 0.5;
             if (rxFaOn) {
                 double targetFc = eval("remixfx_filter_a_cutoff", songSec, 1000.0);
@@ -473,7 +483,7 @@ final class TahoeDsp27 {
                 lfoSyncPositive = positive;
                 if (hasRepeater) {
                     boolean wasRepActive = repActive;
-                    updateRepeater(frameSongSec, beatFrames);
+                    updateRepeater(frameSongSec, rxBpm);
                     if (repActive && !wasRepActive) {
                         repPostQ1 = q1Active;
                     }
@@ -654,6 +664,24 @@ final class TahoeDsp27 {
 
     private final float[] repScratch = new float[2];
 
+    private double computeCapturedScale() {
+        double denom = Math.max(repCapturePhase, (double) repLoopLen);
+        if (denom <= 0.0) return 1.0;
+        double scale = repCapturePos / denom;
+        return Math.abs(scale - 1.0) <= 1e-12 ? 1.0 : scale;
+    }
+
+    private static float readLinear(float[] buf, double pos, int validLen) {
+        if (validLen <= 0) return 0f;
+        if (validLen == 1) return buf[0];
+        double clamped = Math.max(0.0, Math.min(pos, (double) validLen));
+        int i0 = Math.min((int) clamped, validLen - 1);
+        float frac = (float) Math.max(0.0, Math.min(1.0, clamped - i0));
+        if (frac == 0f) return buf[i0];
+        int i1 = (i0 + 1 < validLen) ? i0 + 1 : 0;
+        return buf[i0] + (buf[i1] - buf[i0]) * frac;
+    }
+
     private float[] processRepeaterSample(float l, float r, float rxRepDry, float rxRepWet, float repSmoothAlpha) {
         float targetDry = repActive ? rxRepDry : 1.0f;
         float targetWet = repActive ? rxRepWet : 0.0f;
@@ -662,26 +690,64 @@ final class TahoeDsp27 {
         if (Math.abs(targetDry - repDrySmoothed) < 1e-5f) repDrySmoothed = targetDry;
         if (Math.abs(targetWet - repWetSmoothed) < 1e-5f) repWetSmoothed = targetWet;
         if (repCapturing) {
-            repBufL[repCapturePos] = l;
-            repBufR[repCapturePos] = r;
-            if (++repCapturePos >= repLoopLen) {
+            if (repCapturePos < repBufL.length) {
+                repBufL[repCapturePos] = l;
+                repBufR[repCapturePos] = r;
+                repCapturePos++;
+            }
+            double step = repCurrentBpm == repCaptureBpm ? 1.0 : repCurrentBpm / repCaptureBpm;
+            repCapturePhase += step;
+            if (repCapturePhase >= repLoopLen || repCapturePos >= repBufL.length) {
+                repCapturedScale = computeCapturedScale();
                 repCapturing = false;
-                repLoopPos = 0;
+                if (repCapturePhase >= repLoopLen) {
+                    repLoopPhase = (repCurrentBpm == repCaptureBpm && repCapturePhase == repLoopLen)
+                            ? 0.0
+                            : (repCapturePhase - repLoopLen) % repLoopLen;
+                } else {
+                    repLoopPhase = 0.0;
+                }
             }
         } else if (repActive) {
-            float rl = repBufL[repLoopPos];
-            float rr = repBufR[repLoopPos];
             // 2ms raised-cosine splice against the corresponding head sample of the loop.
             int xfadeSamples = Math.min(repLoopLen / 4, (int) (sampleRate * 0.002));
-            int remain = repLoopLen - repLoopPos;
-            if (remain < xfadeSamples && xfadeSamples > 0) {
-                int headIdx = Math.min(repLoopLen - 1, xfadeSamples - remain);
-                float w = (float) (0.5 - 0.5 * Math.cos(Math.PI * remain / xfadeSamples));
-                rl = rl * w + repBufL[headIdx] * (1.0f - w);
-                rr = rr * w + repBufR[headIdx] * (1.0f - w);
+            boolean exactInt = repCapturedScale == 1.0 && repCurrentBpm == repCaptureBpm
+                    && repLoopPhase == (int) repLoopPhase;
+            float rl;
+            float rr;
+            if (exactInt) {
+                int loopPos = ((int) repLoopPhase) % repLoopLen;
+                rl = repBufL[loopPos];
+                rr = repBufR[loopPos];
+                int remain = repLoopLen - loopPos;
+                if (remain < xfadeSamples && xfadeSamples > 0) {
+                    int headIdx = Math.min(repLoopLen - 1, xfadeSamples - remain);
+                    float w = (float) (0.5 - 0.5 * Math.cos(Math.PI * remain / xfadeSamples));
+                    rl = rl * w + repBufL[headIdx] * (1.0f - w);
+                    rr = rr * w + repBufR[headIdx] * (1.0f - w);
+                }
+                loopPos++;
+                if (loopPos >= repLoopLen) loopPos = 0;
+                repLoopPhase = loopPos;
+            } else {
+                int validLen = Math.min(repCapturePos, repBufL.length);
+                double readPos = repLoopPhase * repCapturedScale;
+                rl = readLinear(repBufL, readPos, validLen);
+                rr = readLinear(repBufR, readPos, validLen);
+                double remain = repLoopLen - repLoopPhase;
+                if (xfadeSamples > 0 && remain < xfadeSamples) {
+                    double headPhase = xfadeSamples - remain;
+                    float w = (float) (0.5 - 0.5 * Math.cos(Math.PI * remain / xfadeSamples));
+                    double headPos = headPhase * repCapturedScale;
+                    rl = rl * w + readLinear(repBufL, headPos, validLen) * (1.0f - w);
+                    rr = rr * w + readLinear(repBufR, headPos, validLen) * (1.0f - w);
+                }
+                double step = repCurrentBpm == repCaptureBpm ? 1.0 : repCurrentBpm / repCaptureBpm;
+                repLoopPhase += step;
+                if (repLoopPhase >= repLoopLen) {
+                    repLoopPhase %= repLoopLen;
+                }
             }
-            repLoopPos++;
-            if (repLoopPos >= repLoopLen) repLoopPos = 0;
             l = l * repDrySmoothed + rl * repWetSmoothed;
             r = r * repDrySmoothed + rr * repWetSmoothed;
         }
@@ -690,7 +756,7 @@ final class TahoeDsp27 {
         return repScratch;
     }
 
-    private void updateRepeater(double songSec, double beatFrames) {
+    private void updateRepeater(double songSec, double rxBpm) {
         if (repBufL == null) {
             repActive = false;
             repCapturing = false;
@@ -703,20 +769,38 @@ final class TahoeDsp27 {
             return;
         }
 
+        double bpm = Double.isFinite(rxBpm) ? clamp(rxBpm, MIN_REMIX_BPM, 260.0) : MIN_REMIX_BPM;
+        repCurrentBpm = bpm;
+
         double rate = TahoeStyleCatalog27.evaluateParameter(repeaterControls, "remixfx_repeater_rate", songSec, 1.0);
         int clampedRate = (int) clamp(rate, 0, REPEATER_BEATS.length - 1);
         if (repActive && clampedRate == repLastRate) return;
 
-        repLoopLen = (int) Math.max(1, Math.min(repBufL.length, Math.round(REPEATER_BEATS[clampedRate] * beatFrames)));
+        if (!repActive) {
+            repCaptureBpm = bpm;
+        }
+        double captureBeatFrames = 60.0 * sampleRate / repCaptureBpm;
+        int newLoop = (int) Math.max(1, Math.round(REPEATER_BEATS[clampedRate] * captureBeatFrames));
+        if (newLoop > repBufL.length) {
+            repBufL = Arrays.copyOf(repBufL, newLoop);
+            repBufR = Arrays.copyOf(repBufR, newLoop);
+        }
+        repLoopLen = Math.min(newLoop, repBufL.length);
+        boolean wasCapturing = repCapturing;
         if (!repActive) {
             repCapturePos = 0;
-            repLoopPos = 0;
+            repCapturePhase = 0.0;
+            repCapturedScale = 1.0;
+            repLoopPhase = 0.0;
         } else {
-            repLoopPos %= repLoopLen;
-            if (repCapturing && repCapturePos >= repLoopLen) repLoopPos = 0;
+            repLoopPhase %= repLoopLen;
+            if (wasCapturing && repCapturePhase >= repLoopLen) repLoopPhase = 0.0;
         }
         // A longer loop can finish capturing past the existing phrase prefix.
-        repCapturing = repCapturePos < repLoopLen;
+        repCapturing = repCapturePhase < repLoopLen && repCapturePos < repBufL.length;
+        if (wasCapturing && !repCapturing) {
+            repCapturedScale = computeCapturedScale();
+        }
         repActive = true;
         repLastRate = clampedRate;
     }
