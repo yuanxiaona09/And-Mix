@@ -563,9 +563,27 @@ public final class TahoeAudioProcessor implements InvocationHandler {
             if (followHead <= 0) return;
             long leadHead = leadTrack.getPlaybackHeadPosition() & 0xFFFFFFFFL;
             int followRate = followTrack.getSampleRate();
+            android.media.AudioTimestamp leadTs = new android.media.AudioTimestamp();
+            android.media.AudioTimestamp followTs = new android.media.AudioTimestamp();
+            boolean hasLeadTs = leadTrack.getTimestamp(leadTs);
+            boolean hasFollowTs = followTrack.getTimestamp(followTs);
+            // AudioTimestamp.nanoTime uses CLOCK_MONOTONIC (System.nanoTime()),
+            // not nowNs (SystemClock.elapsedRealtimeNanos() / CLOCK_BOOTTIME).
+            long monoNowNs = System.nanoTime();
+            double leadTsFrame = hasLeadTs
+                    ? TahoeStartAlignment.interpolateTimestampFrame(
+                            leadTs.framePosition, leadTs.nanoTime, monoNowNs, leadTrackSampleRate)
+                    : Double.NaN;
+            double followTsFrame = hasFollowTs
+                    ? TahoeStartAlignment.interpolateTimestampFrame(
+                            followTs.framePosition, followTs.nanoTime, monoNowNs, followRate)
+                    : Double.NaN;
+            TahoeStartAlignment.PlayoutClock clock = TahoeStartAlignment.selectPlayoutClock(
+                    leadHead, leadTsFrame, followHead, followTsFrame, followRate);
+            if (clock == null) return;
             playoutAligned = true;
-            double leadElapsedSec = (leadHead - leadTransitionStartOutFrame) / (double) leadTrackSampleRate;
-            double followElapsedSec = (followHead / (double) followRate)
+            double leadElapsedSec = (clock.leadFrame() - leadTransitionStartOutFrame) / (double) leadTrackSampleRate;
+            double followElapsedSec = (clock.followFrame() / (double) followRate)
                     + (startCompensatedTotalFrames / (double) outRate)
                     - (prerollOutputFrames / (double) outRate);
             double lagSec = leadElapsedSec - followElapsedSec;
@@ -580,7 +598,8 @@ public final class TahoeAudioProcessor implements InvocationHandler {
                                 + " followMs=" + Math.round(followElapsedSec * 1000.0)
                                 + " prerollMs=" + Math.round(prerollOutputFrames * 1000.0 / outRate)
                                 + " lagMs=" + Math.round(lagSec * 1000.0)
-                                + " frames=" + frames);
+                                + " frames=" + frames
+                                + " clock=" + clock.source());
                     }
                 } else {
                     int frames = (int) Math.round(-lagSec * outRate);
@@ -591,7 +610,8 @@ public final class TahoeAudioProcessor implements InvocationHandler {
                                 + " followMs=" + Math.round(followElapsedSec * 1000.0)
                                 + " prerollMs=" + Math.round(prerollOutputFrames * 1000.0 / outRate)
                                 + " lagMs=" + Math.round(lagSec * 1000.0)
-                                + " frames=" + frames);
+                                + " frames=" + frames
+                                + " clock=" + clock.source());
                     }
                 }
             } else {
@@ -599,7 +619,8 @@ public final class TahoeAudioProcessor implements InvocationHandler {
                         + " leadMs=" + Math.round(leadElapsedSec * 1000.0)
                         + " followMs=" + Math.round(followElapsedSec * 1000.0)
                         + " prerollMs=" + Math.round(prerollOutputFrames * 1000.0 / outRate)
-                        + " lagMs=" + Math.round(lagSec * 1000.0));
+                        + " lagMs=" + Math.round(lagSec * 1000.0)
+                        + " clock=" + clock.source());
             }
             return;
         }

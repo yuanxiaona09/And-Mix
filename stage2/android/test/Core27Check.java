@@ -31,6 +31,7 @@ public final class Core27Check {
         verifyDance26B131Scoring();
         verifyP1P2ReverbAndRepeaterWrap();
         verifyDsp27BeatClock();
+        verifyVariableTempoRepeaterAlignment();
         verifySettingsModes();
         if (args.length > 0) {
             verifyEndToEndPlanBeatMatched();
@@ -412,39 +413,305 @@ public final class Core27Check {
         var reference = new float[2 * 4000];
         Arrays.fill(reference, 1f);
         new TahoeDsp27(sampleRate, gateControls).processStereo(reference, 0, 4000, 0.0, 1.0);
+        var gateControls240 = new ArrayList<>(gateControls);
+        gateControls240.add(remixConstant("beats_per_minute", 240.0));
+        var referenceAt240 = new float[2 * 4000];
+        Arrays.fill(referenceAt240, 1f);
+        new TahoeDsp27(sampleRate, gateControls240).processStereo(referenceAt240, 0, 4000, 0.0, 1.0);
         // The first sync is on frame 500, between sub-block boundaries.
+        // At 2.0x post-TimePitch rateScale, effective BPM is 240 (2000 frames/beat).
         for (int frame = 0; frame < 4000; frame++) {
-            checkClose(reference[frame * 2], pcmAt2x[(frame + 500) * 2], "LFO follows rendered frames");
+            checkClose(referenceAt240[frame * 2], pcmAt2x[(frame + 500) * 2], "LFO follows tempo-scaled rendered frames");
         }
-        checkClose(reference[499 * 2], pcmAt2x[499 * 2], "LFO preroll");
+        checkClose(referenceAt240[499 * 2], pcmAt2x[499 * 2], "LFO preroll");
         // At 2x, the zero write is at frame 4000 and the next positive write at 6000.
-        checkClose(reference[3500 * 2], pcmAt2x[4000 * 2], "Falling edge must preserve phase");
-        checkClose(reference[1499 * 2], pcmAt2x[5999 * 2], "LFO continues after falling edge");
-        checkClose(reference[0], pcmAt2x[6000 * 2], "LFO resets at second rising edge");
+        checkClose(referenceAt240[3500 * 2], pcmAt2x[4000 * 2], "Falling edge must preserve phase");
+        checkClose(referenceAt240[1499 * 2], pcmAt2x[5999 * 2], "LFO continues after falling edge");
+        checkClose(referenceAt240[0], pcmAt2x[6000 * 2], "LFO resets at second rising edge");
         checkClose(0.5, reference[0], "Gater pulse midpoint");
         checkClose(1, reference[1000 * 2], "Gater one-beat positive peak");
         checkClose(0, reference[3000 * 2], "Gater one-beat negative peak");
         checkClose(0, gaterNoise(0), "Gater noise at zero level");
         checkClose(gaterNoise(1) * Math.pow(10.0, -1.5), gaterNoise(0.5), "Gater noise gain");
 
-        var echo = new TahoeDsp27(8000, List.of(sync, remixConstant("delay_on", 1),
+        var echo1x = new TahoeDsp27(8000, List.of(sync, remixConstant("delay_on", 1),
                 remixConstant("delay_level", 1)));
-        float[] pcm = new float[2 * 1501];
-        pcm[0] = 1;
-        echo.processStereo(pcm, 0, 1501, 10, 2);
-        if (pcm[2 * 1499] != 0 || Math.abs(pcm[2 * 1500] - 1.4142135f) > 1e-4f) {
-            throw new AssertionError("Default TapeDelay tap must occupy 0.375 beats (1500 rendered frames) with sqrt(2) scaling");
+        float[] pcm1x = new float[2 * 1501];
+        pcm1x[0] = 1;
+        echo1x.processStereo(pcm1x, 0, 1501, 10, 1.0);
+        if (pcm1x[2 * 1499] != 0 || Math.abs(pcm1x[2 * 1500] - 1.4142135f) > 1e-4f) {
+            throw new AssertionError("Default TapeDelay tap at 1x must occupy 0.375 beats (1500 rendered frames) with sqrt(2) scaling");
+        }
+        var echo2x = new TahoeDsp27(8000, List.of(sync, remixConstant("delay_on", 1),
+                remixConstant("delay_level", 1)));
+        float[] pcm2x = new float[2 * 751];
+        pcm2x[0] = 1;
+        echo2x.processStereo(pcm2x, 0, 751, 10, 2.0);
+        if (pcm2x[2 * 749] != 0 || Math.abs(pcm2x[2 * 750] - 1.4142135f) > 1e-4f) {
+            throw new AssertionError("Default TapeDelay tap at 2x must occupy 0.375 beats (750 rendered frames) with sqrt(2) scaling");
         }
 
         var repeatOn = new TahoeStyleCatalog27.ResolvedRamp("REMIX_FX", "remixfx_repeater_on",
                 10, 10, 0, 1, TahoeStyleCatalog27.Curve.LINEAR);
-        var repeater = new TahoeDsp27(8000, List.of(sync, repeatOn, remixConstant("repeater_rate", 6)));
-        float[] repeated = new float[2 * 501];
-        repeated[0] = 0.5f;
-        repeater.processStereo(repeated, 0, 501, 10, 2.0);
-        if (repeated[0] != 0.5f || repeated[998] != 0f || Math.abs(repeated[1000] - 0.5f) > 1e-3f) {
-            throw new AssertionError("Repeater must capture 500 rendered frames at the selected rate");
+        var repeater1x = new TahoeDsp27(8000, List.of(sync, repeatOn, remixConstant("repeater_rate", 6)));
+        float[] repeated1x = new float[2 * 501];
+        repeated1x[0] = 0.5f;
+        repeater1x.processStereo(repeated1x, 0, 501, 10, 1.0);
+        if (repeated1x[0] != 0.5f || repeated1x[998] != 0f || Math.abs(repeated1x[1000] - 0.5f) > 1e-3f) {
+            throw new AssertionError("Repeater at 1x must capture 500 rendered frames at the selected rate");
         }
+        var repeater2x = new TahoeDsp27(8000, List.of(sync, repeatOn, remixConstant("repeater_rate", 6)));
+        float[] repeated2x = new float[2 * 501];
+        repeated2x[0] = 0.5f;
+        repeater2x.processStereo(repeated2x, 0, 501, 10, 2.0);
+        double repAlpha = 1.0 - Math.exp(-1.0 / (8000.0 * 0.0087));
+        double expectedWet250 = 0.5 * (1.0 - Math.pow(1.0 - repAlpha, 251));
+        if (repeated2x[0] != 0.5f || repeated2x[498] != 0f
+                || Math.abs(repeated2x[500] - expectedWet250) > 1e-3f
+                || repeated2x[998] != 0f || Math.abs(repeated2x[1000] - 0.5f) > 1e-3f) {
+            throw new AssertionError("Repeater at 2x must capture 250 rendered frames and repeat at frames 250 and 500: f250="
+                    + repeated2x[500] + " expected250=" + expectedWet250 + " f500=" + repeated2x[1000]);
+        }
+    }
+
+    private static void verifyVariableTempoRepeaterAlignment() {
+        var style17 = TahoeStyleCatalog27.byId(17);
+        int sampleRate = 48_000;
+        int blockSize = 512;
+        String[] scenarioNames = {"accelerate 124->128", "decelerate 128->122"};
+        double[][] scenarioBpms = {{124.0, 128.0}, {128.0, 122.0}};
+
+        for (int s = 0; s < scenarioNames.length; s++) {
+            String name = scenarioNames[s];
+            double startBpm = scenarioBpms[s][0];
+            double endBpm = scenarioBpms[s][1];
+            double beatSec = 60.0 / startBpm;
+            int totalBeats = 64; // Style 17 duration = 16 bars
+            double spanSec = totalBeats * beatSec;
+            var allRamps = TahoeStyleCatalog27.resolveLaneRamps(style17, true, 0.0, spanSec, startBpm, 0.5);
+            var ramps = new ArrayList<TahoeStyleCatalog27.ResolvedRamp>();
+            for (var r : allRamps) {
+                if ("remixfx_beats_per_minute".equals(r.parameterId())
+                        || r.parameterId().startsWith("remixfx_repeater_")) {
+                    ramps.add(r);
+                }
+            }
+            var dsp = new TahoeDsp27(sampleRate, ramps);
+
+            // Generate stereo signal in rendered playout time while ramping rateScale linearly across 16 bars.
+            // Kicks in Bar 8 (beats 32..35) are positive (+1f); beat 36 (Bar 9 Beat 1) is negative (-1f)
+            // so any over-capture at the end of Bar 8 leaks as a negative double-kick into Bars 9..15.
+            double endRate = endBpm / startBpm;
+            int estimatedFrames = (int) Math.ceil((spanSec / Math.min(1.0, endRate)) * sampleRate) + blockSize * 4;
+            float[] outLeft = new float[estimatedFrames];
+            float[] outRight = new float[estimatedFrames];
+            double[] beatPlayoutFrame = new double[totalBeats + 1];
+            Arrays.fill(beatPlayoutFrame, Double.NaN);
+            float[] pcm = new float[blockSize * 2];
+
+            double songSec = 0.0;
+            int playoutFrame = 0;
+            int nextBeat = 0;
+            while (songSec < spanSec) {
+                double progress = Math.max(0.0, Math.min(1.0, songSec / spanSec));
+                double blockRate = 1.0 + (endRate - 1.0) * progress;
+                double stepSec = blockRate / sampleRate;
+                for (int i = 0; i < blockSize; i++) {
+                    double frameSong = songSec + i * stepSec;
+                    double frameBeat = frameSong / beatSec;
+                    while (nextBeat <= totalBeats && frameBeat >= nextBeat) {
+                        double frac = stepSec > 0.0 ? (nextBeat * beatSec - (frameSong - stepSec)) / stepSec : 0.0;
+                        beatPlayoutFrame[nextBeat] = (playoutFrame + i - 1) + Math.max(0.0, Math.min(1.0, frac));
+                        nextBeat++;
+                    }
+                    double localFrames = (frameSong - Math.floor(frameBeat) * beatSec) / stepSec;
+                    int beatIdx = (int) Math.floor(frameBeat);
+                    float env = (localFrames >= 0.0 && localFrames <= 6.0)
+                            ? (float) Math.max(0.0, 1.0 - Math.abs(localFrames - 3.0) / 3.0)
+                            : 0f;
+                    float sample = beatIdx == 36 ? -env : env;
+                    pcm[2 * i] = sample;
+                    pcm[2 * i + 1] = sample;
+                }
+                dsp.processStereo(pcm, 0, blockSize, songSec, blockRate);
+                if (playoutFrame + blockSize > outLeft.length) {
+                    int nextLen = Math.max(outLeft.length * 2, playoutFrame + blockSize);
+                    outLeft = Arrays.copyOf(outLeft, nextLen);
+                    outRight = Arrays.copyOf(outRight, nextLen);
+                }
+                for (int i = 0; i < blockSize; i++) {
+                    outLeft[playoutFrame + i] = pcm[2 * i];
+                    outRight[playoutFrame + i] = pcm[2 * i + 1];
+                }
+                songSec += blockSize * stepSec;
+                playoutFrame += blockSize;
+            }
+
+            for (int i = 0; i < playoutFrame; i++) {
+                if (Math.abs(outLeft[i] - outRight[i]) > 1e-6f) {
+                    throw new AssertionError(name + " stereo mismatch at frame " + i
+                            + ": L=" + outLeft[i] + " R=" + outRight[i]);
+                }
+            }
+
+            int bar9Start = (int) (beatPlayoutFrame[36] + 200);
+            int bar15End = Math.min((int) (beatPlayoutFrame[60] - 200), playoutFrame - 1);
+            float minBar9To15 = 0f;
+            for (int i = bar9Start; i <= bar15End; i++) {
+                if (outLeft[i] < minBar9To15) minBar9To15 = outLeft[i];
+            }
+            if (!(minBar9To15 > -0.05f)) {
+                throw new AssertionError(name + ": Bar 8 over-captured Bar 9 Beat 1 (minSample=" + minBar9To15 + ")");
+            }
+
+            double maxErrorMs = 0.0;
+            for (int beat = 36; beat <= 63; beat++) {
+                double expectedCenter = beatPlayoutFrame[beat] + 3.0;
+                int searchRadius = beat >= 60 ? (int) (sampleRate * 0.04) : (int) (sampleRate * 0.15);
+                int lo = Math.max(0, (int) expectedCenter - searchRadius);
+                int hi = Math.min(playoutFrame - 1, (int) expectedCenter + searchRadius);
+                int bestIdx = lo;
+                float bestVal = -1f;
+                for (int i = lo; i <= hi; i++) {
+                    if (outLeft[i] > bestVal) {
+                        bestVal = outLeft[i];
+                        bestIdx = i;
+                    }
+                }
+                if (!(bestVal > 0.5f)) {
+                    throw new AssertionError(name + " beat " + beat + " missing repeated kick (peak=" + bestVal + ")");
+                }
+                double errMs = Math.abs(bestIdx - expectedCenter) * 1000.0 / sampleRate;
+                if (errMs > maxErrorMs) maxErrorMs = errMs;
+                if (errMs > 3.0) {
+                    throw new AssertionError(name + " beat " + beat + " drifted by " + errMs + " ms (> 3.0 ms)");
+                }
+            }
+            System.out.println("PASS: Style 17 repeater " + name
+                    + " maxErrorMs=" + String.format(java.util.Locale.ROOT, "%.3f", maxErrorMs)
+                    + " minBar9To15=" + String.format(java.util.Locale.ROOT, "%.4f", minBar9To15));
+        }
+
+        // Short-to-long rate switch resumes capture cleanly and keeps stereo channels aligned.
+        int sr16 = 16_000;
+        var linear = TahoeStyleCatalog27.Curve.LINEAR;
+        double switchSec = 12_000.0 / sr16;
+        var resumeRamps = List.of(
+                remixConstant("beats_per_minute", 120.0),
+                remixConstant("repeater_on", 1.0),
+                remixConstant("repeater_mix", 1.0),
+                new TahoeStyleCatalog27.ResolvedRamp("REMIX_FX", "remixfx_repeater_rate",
+                        switchSec, switchSec, 3.0, 2.0, linear));
+        var resumeDsp = new TahoeDsp27(sr16, resumeRamps);
+        double resumeSong = 0.0;
+        float[] frame2 = new float[2];
+        for (int f = 0; f < 12_000; f++) {
+            double rateScale = (120.0 + 4.0 * (f / 12_000.0)) / 120.0;
+            float v = f == 100 ? 0.9f : 0.1f;
+            frame2[0] = v;
+            frame2[1] = v;
+            resumeDsp.processStereo(frame2, 0, 1, resumeSong, rateScale);
+            if (Math.abs(frame2[0] - frame2[1]) > 1e-6f) {
+                throw new AssertionError("Short->long stereo mismatch before switch at " + f);
+            }
+            resumeSong += rateScale / sr16;
+        }
+        // First sample after switching to 2-beat loop (at song >= switchSec) must resume live passthrough.
+        frame2[0] = 0.77f;
+        frame2[1] = 0.77f;
+        resumeDsp.processStereo(frame2, 0, 1, Math.max(resumeSong, switchSec + 1e-4), 124.0 / 120.0);
+        if (Math.abs(frame2[0] - 0.77f) > 1e-5f || Math.abs(frame2[0] - frame2[1]) > 1e-6f) {
+            throw new AssertionError("Short->long switch must resume live capture, got L=" + frame2[0] + " R=" + frame2[1]);
+        }
+        boolean sawReplayedMarker = false;
+        double afterSwitchSong = Math.max(resumeSong, switchSec + 1e-4) + (124.0 / 120.0) / sr16;
+        for (int f = 0; f < 24_000; f++) {
+            frame2[0] = 0f;
+            frame2[1] = 0f;
+            resumeDsp.processStereo(frame2, 0, 1, afterSwitchSong, 124.0 / 120.0);
+            if (!Float.isFinite(frame2[0]) || !Float.isFinite(frame2[1])
+                    || Math.abs(frame2[0] - frame2[1]) > 1e-6f) {
+                throw new AssertionError("Short->long playback invalid at " + f);
+            }
+            if (f > 7_000 && Math.abs(frame2[0] - 0.77f) < 0.15f) sawReplayedMarker = true;
+            afterSwitchSong += (124.0 / 120.0) / sr16;
+        }
+        if (!sawReplayedMarker) {
+            throw new AssertionError("Resumed capture prefix/suffix must replay cleanly after short->long switch");
+        }
+
+        // Severe deceleration (< 0.75x margin) hitting repeater buffer capacity must stay finite and in-bounds,
+        // and reset() must restore bit-exact constant-speed parity with a fresh instance.
+        int sr8 = 8_000;
+        var severeRamps = List.of(
+                remixConstant("beats_per_minute", 120.0),
+                remixConstant("repeater_on", 1.0),
+                remixConstant("repeater_rate", 0.0),
+                remixConstant("repeater_mix", 1.0));
+        var severeDsp = new TahoeDsp27(sr8, severeRamps);
+        float[] block = new float[128 * 2];
+        double severeSong = 0.0;
+        for (int b = 0; b < 600; b++) {
+            double rateScale = b < 350 ? (1.0 - 0.55 * (b / 350.0)) : 0.45; // decelerates 120 -> 54 BPM
+            for (int i = 0; i < 128; i++) {
+                float x = ((b * 128 + i) % 500 == 0) ? 0.5f : 0f;
+                block[i * 2] = x;
+                block[i * 2 + 1] = x;
+            }
+            severeDsp.processStereo(block, 0, 128, severeSong, rateScale);
+            for (int i = 0; i < 128; i++) {
+                if (!Float.isFinite(block[i * 2]) || !Float.isFinite(block[i * 2 + 1])
+                        || Math.abs(block[i * 2] - block[i * 2 + 1]) > 1e-6f) {
+                    throw new AssertionError("Severe deceleration produced invalid sample at block " + b + " frame " + i);
+                }
+            }
+            severeSong += (128 * rateScale) / sr8;
+        }
+
+        severeDsp.reset();
+        var freshDsp = new TahoeDsp27(sr8, severeRamps);
+        int checkFrames = sr8 * 5;
+        float[] a = new float[checkFrames * 2];
+        float[] bBuf = new float[checkFrames * 2];
+        for (int f = 0; f < checkFrames; f++) {
+            float x = (((f * 37) % 97) - 48) / 100f;
+            a[f * 2] = x;
+            a[f * 2 + 1] = -x;
+            bBuf[f * 2] = x;
+            bBuf[f * 2 + 1] = -x;
+        }
+        severeDsp.processStereo(a, 0, checkFrames, 0.0, 1.0);
+        freshDsp.processStereo(bBuf, 0, checkFrames, 0.0, 1.0);
+        for (int i = 0; i < a.length; i++) {
+            if (Float.floatToRawIntBits(a[i]) != Float.floatToRawIntBits(bBuf[i])) {
+                throw new AssertionError("reset() must restore bit-exact constant-speed parity at sample " + i
+                        + ": reset=" + a[i] + " fresh=" + bBuf[i]);
+            }
+        }
+
+        // MultiChannel (7.1.4) propagates rateScale across all channel groups without cross-group crosstalk
+        // and resets cleanly.
+        var mcRamps = List.of(
+                remixConstant("beats_per_minute", 120.0),
+                remixConstant("repeater_on", 1.0),
+                remixConstant("repeater_rate", 6.0),
+                remixConstant("repeater_mix", 1.0));
+        var mc = new TahoeDsp27.MultiChannel(sr8, 12, mcRamps);
+        int mcFrames = 501;
+        float[] mcPcm = new float[mcFrames * 12];
+        mcPcm[0] = 0.5f;   // FL (group 0, repeater enabled)
+        mcPcm[1] = -0.5f;  // FR (group 0, repeater enabled)
+        mcPcm[2] = 0.25f;  // C  (group 1, allowRemixBufferFx=false)
+        mc.processInterleaved(mcPcm, 0, mcFrames, 0.0, 2.0);
+        if (Math.abs(mcPcm[500 * 12] - 0.5f) > 1e-3f || Math.abs(mcPcm[500 * 12 + 1] + 0.5f) > 1e-3f
+                || mcPcm[500 * 12 + 2] != 0f || mcPcm[2] != 0.25f) {
+            throw new AssertionError("MultiChannel must propagate rateScale to group 0 without crosstalk: FL500="
+                    + mcPcm[500 * 12] + " FR500=" + mcPcm[500 * 12 + 1] + " C500=" + mcPcm[500 * 12 + 2]);
+        }
+        mc.reset();
+        float[] mcSilent = new float[mcFrames * 12];
+        mc.processInterleaved(mcSilent, 0, mcFrames, 0.0, 1.0);
+        requireSilence(mcSilent, "MultiChannel.reset() must clear all group repeater states");
     }
 
     private static float gaterNoise(double noiseLevel) {
