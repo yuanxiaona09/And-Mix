@@ -10,8 +10,8 @@ val legacyAndroidDir = File(stageDir, "android")
 val sharedBuildDir = File(stageDir, "build")
 val depsDir = File(sharedBuildDir, "deps")
 
-val moduleVersionCode = 533
-val moduleVersionName = "0.6.0-beta49"
+val moduleVersionCode = 534
+val moduleVersionName = "0.6.0-beta50"
 
 val generatedFixtureDir = layout.buildDirectory.dir("generated/fixture").get().asFile
 val generatedLegacyJavaDir = layout.buildDirectory.dir("generated/legacy-java").get().asFile

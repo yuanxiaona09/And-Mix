@@ -1563,6 +1563,21 @@ public final class TransitionDiagnostics extends XposedModule {
         }
     }
 
+    private boolean isPolicyEmptyPair(Object control, Object leadItem, Object followItem) {
+        if (!active) return false;
+        PlacementRequest empty = policyEmptyPublication;
+        if (empty == null || control == null || leadItem == null || followItem == null) return false;
+        if (empty.control() != control) return false;
+        NativeWindow window;
+        synchronized (NATIVE_WINDOWS) { window = NATIVE_WINDOWS.get(control); }
+        if (window != null && sameSongItem(window.leadItem(), leadItem)
+                && sameSongItem(window.followItem(), followItem)) {
+            return false;
+        }
+        return sameSongItem(empty.leadItem(), leadItem)
+                && sameSongItem(empty.followItem(), followItem);
+    }
+
     private void clearNativeWindowInHost(Object control) {
         if (control == null) return;
         synchronized (NATIVE_WINDOWS) { NATIVE_WINDOWS.remove(control); }
@@ -1960,6 +1975,7 @@ public final class TransitionDiagnostics extends XposedModule {
         }
         var mappedOut = new TahoeSpatialTiming.MappedRegions[1];
         if (decision.state() == TahoePolicyPublication.State.PUBLISH && decision.candidate() != null) {
+            policyEmptyPublication = null;
             var plan = buildPlan(placement, decision.algorithm(), decision.candidate(), mappedOut);
             if (plan == null) {
                 var session = allStylePolicies.get(placement.control());
@@ -3023,6 +3039,10 @@ public final class TransitionDiagnostics extends XposedModule {
                             injectNativeWindow(control, outgoing, incoming, periodItem);
                             Object outgoingItem = outgoing != null ? periodItem.invoke(control, outgoing) : null;
                             Object incomingItem = incoming != null ? periodItem.invoke(control, incoming) : null;
+                            if (isPolicyEmptyPair(control, outgoingItem, incomingItem)) {
+                                clearNativeWindowInHost(control);
+                                return Boolean.FALSE;
+                            }
                             if (active && target != null && !target.sameTiming(sampledBeatMatchedPlan)
                                     && outgoing != null && incoming != null) {
                                 try {
@@ -3220,6 +3240,12 @@ public final class TransitionDiagnostics extends XposedModule {
                             int followId = id(chain.getArg(1));
                             observeComposerPair(chain.getThisObject(), chain.getArg(0), chain.getArg(1));
                             long key = pairKey(leadId, followId);
+                            if (isPolicyEmptyPair(chain.getThisObject(), chain.getArg(0), chain.getArg(1))) {
+                                clearNativeWindowInHost(chain.getThisObject());
+                                emit("tahoe-native-transition-suppressed reason=policy-empty"
+                                        + " lead=" + leadId + " follow=" + followId);
+                                return Boolean.FALSE;
+                            }
                             if (NATIVE_COMPOSER_TRANSITION_ENABLED) {
                                 Object result;
                                 try {
